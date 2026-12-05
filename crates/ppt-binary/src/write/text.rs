@@ -73,6 +73,7 @@ impl Fonts {
 /// What text colours resolve against, and where font names are indexed.
 pub(crate) struct TextCtx<'a> {
     pub fonts: &'a mut Fonts,
+    pub links: &'a mut crate::link::Links,
     pub scheme: &'a ColorScheme,
     /// The theme's heading and body fonts, for `+mj-lt`, `+mn-ea` and the like.
     pub theme: &'a FontScheme,
@@ -358,6 +359,8 @@ pub(crate) fn text_block(text: &TextBody, text_type: u32, inherited: &dyn Fn(u8)
     let mut para_runs: Vec<(u32, u16, Vec<u8>)> = Vec::new();
     let mut char_runs: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut fields: Vec<Vec<u8>> = Vec::new();
+    // Linked ranges: start, end, mouse over, link.
+    let mut links: Vec<(u32, u32, bool, &craft_pptx::text::Hyperlink)> = Vec::new();
     let push_run = |runs: &mut Vec<(u32, Vec<u8>)>, n: u32, cf: Vec<u8>| {
         if n == 0 {
             return;
@@ -403,9 +406,6 @@ pub(crate) fn text_block(text: &TextBody, text_type: u32, inherited: &dyn Fn(u8)
         };
         for run in &para.runs {
             let props = run_props(&run.props);
-            if props.link.is_some() || props.hover.is_some() {
-                cx.lost.push("links and click actions");
-            }
             let at = chars.len() as u32;
             let n = match &run.kind {
                 RunKind::Break => {
@@ -433,6 +433,13 @@ pub(crate) fn text_block(text: &TextBody, text_type: u32, inherited: &dyn Fn(u8)
                 }
             };
             push_run(&mut char_runs, n, cf9(&props, cx, pp9rt));
+            for (hover, h) in [(false, &run.props.link), (true, &run.props.hover)] {
+                let Some(h) = h else { continue };
+                match links.last_mut() {
+                    Some(l) if l.1 == at && l.2 == hover && *l.3 == *h => l.1 = at + n,
+                    _ => links.push((at, at + n, hover, h)),
+                }
+            }
         }
         // The paragraph mark: a CR between paragraphs, the virtual end mark after the last.
         if pi < last {
@@ -471,6 +478,12 @@ pub(crate) fn text_block(text: &TextBody, text_type: u32, inherited: &dyn Fn(u8)
         }
         b
     });
+    for (start, end, hover, h) in links {
+        if let Some(info) = cx.links.info(h, u16::from(hover)) {
+            out.push(info);
+            out.push(atom(crate::link::TEXT_INTERACTIVE_INFO, u16::from(hover), &le32(&[start, end])));
+        }
+    }
     Block { records: out, style9 }
 }
 

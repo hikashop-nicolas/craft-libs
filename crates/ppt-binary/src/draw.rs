@@ -227,6 +227,9 @@ pub struct RawShape<'a> {
     pub style9: Option<Vec<crate::text::Pf9>>,
     /// The body of its PowerPoint 97 `AnimationInfoAtom`.
     pub anim: Option<&'a [u8]>,
+    /// Its click and mouse-over actions.
+    pub click: Option<crate::link::LinkInfo>,
+    pub hover: Option<crate::link::LinkInfo>,
 }
 
 /// The top-level shapes and the background shape of a `DrawingContainer`.
@@ -295,6 +298,8 @@ fn shape<'a>(sp: &Rec<'a>) -> RawShape<'a> {
         text: None,
         style9: None,
         anim: None,
+        click: None,
+        hover: None,
     };
     // Tables in specificity order: primary (the last one first), then secondary and tertiary.
     let mut primary: Vec<Rec> = vec![];
@@ -347,6 +352,12 @@ fn shape<'a>(sp: &Rec<'a>) -> RawShape<'a> {
                     .and_then(|d| crate::record::Records::new(d).find(|x| x.kind == rt::STYLE_TEXT_PROP9))
                     .map(|x| crate::text::read_style9(x.data));
                 s.anim = r.child(rt::ANIMATION_INFO).and_then(|a| a.child(rt::ANIMATION_INFO_ATOM)).map(|a| a.data);
+                for i in r.children_of(crate::link::INTERACTIVE_INFO) {
+                    let slot = if i.instance == 1 { &mut s.hover } else { &mut s.click };
+                    if slot.is_none() {
+                        *slot = crate::link::info(&i);
+                    }
+                }
             }
             rt::CLIENT_TEXTBOX => s.text = Some(r),
             _ => {}
