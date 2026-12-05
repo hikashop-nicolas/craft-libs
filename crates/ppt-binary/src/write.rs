@@ -54,7 +54,7 @@ pub fn export_report(p: &Presentation) -> Result<(Vec<u8>, Vec<String>), WriteEr
         p,
         fonts: Fonts::default(),
         pictures: Pictures::default(),
-        sounds: crate::sound::Collection::default(),
+        sounds: crate::sound::Collection::new(p),
         lost: Vec::new(),
         links: Default::default(),
         drawings: 0,
@@ -76,7 +76,7 @@ pub(crate) struct Writer<'a> {
     pub p: &'a Presentation,
     pub fonts: Fonts,
     pub pictures: Pictures,
-    sounds: crate::sound::Collection,
+    pub sounds: crate::sound::Collection,
     pub lost: Vec<String>,
     pub links: crate::link::Links,
     /// Drawings written so far (each one an OfficeArt drawing id) and their shapes.
@@ -292,7 +292,14 @@ impl Writer<'_> {
         let m0 = &p.masters[0];
         let scheme = m0.scheme();
         let default_style = {
-            let mut cx = TextCtx { fonts: &mut self.fonts, links: &mut self.links, scheme: &scheme, theme: &m0.theme.fonts, lost: vec![] };
+            let mut cx = TextCtx {
+                fonts: &mut self.fonts,
+                links: &mut self.links,
+                sounds: &mut self.sounds,
+                scheme: &scheme,
+                theme: &m0.theme.fonts,
+                lost: vec![],
+            };
             let style = text::master_style(4, &p.default_text_style, None, &mut cx);
             (style, cx.lost)
         };
@@ -368,7 +375,14 @@ impl Writer<'_> {
         }
         let drawing = d.finish(self, m.background.as_ref());
         let colors = m.scheme();
-        let mut cx = TextCtx { fonts: &mut self.fonts, links: &mut self.links, scheme: &colors, theme: &m.theme.fonts, lost: vec![] };
+        let mut cx = TextCtx {
+            fonts: &mut self.fonts,
+            links: &mut self.links,
+            sounds: &mut self.sounds,
+            scheme: &colors,
+            theme: &m.theme.fonts,
+            lost: vec![],
+        };
         // Title and body, with the master's title, body, date, slide number and footer.
         // The scheme in the master's scheme list (instance 6), and as its own after the drawing.
         let mut kids = vec![slide_atom(1, &[1, 2, 7, 9, 8, 0, 0, 0], 0, 0, 0), atom(rt::COLOR_SCHEME, 6, &scheme)];
@@ -424,7 +438,7 @@ impl Writer<'_> {
         let drawing = d.finish(self, background);
         let mut kids = vec![slide_atom(geom, &phs, MASTER_ID_BASE + 1 + mi as u32, notes_id, flags)];
         if s.hidden || s.transition.is_some() {
-            let sound = s.transition.as_ref().and_then(|t| t.sound).and_then(|m| self.sounds.id(p, m));
+            let sound = s.transition.as_ref().and_then(|t| t.sound).and_then(|m| self.sounds.id(m));
             let t = crate::transition::write(s.transition.as_ref(), s.hidden, sound);
             kids.push(atom(rt::SLIDE_SHOW_SLIDE_INFO, 0, &t.info));
             if t.dropped {

@@ -5,8 +5,7 @@
 //! What is read: jumps to the next, previous, first, last and last viewed slide and to the end of
 //! the show; web and file links (the `TargetAtom`); named shows, programs to run and media to
 //! play, as the `.pptx` reader keeps them; and "stop other sounds". What is left out: macros and
-//! OLE verbs (the model holds neither), the sound to play (this reader has no sound collection),
-//! and a link to a specific slide of the same presentation, whose `LocationAtom` format
+//! OLE verbs (the model holds neither), and a link to a specific slide of the same presentation, whose `LocationAtom` format
 //! [MS-PPT] does not specify.
 
 use std::cell::Cell;
@@ -57,6 +56,8 @@ pub struct Info {
     link: u32,
     link_type: u8,
     stop_sound: bool,
+    /// The sound to play (`SoundIdRef`), 0 for none.
+    pub(crate) sound: u32,
     show_returns: bool,
     /// The macro, program or named show.
     name: String,
@@ -82,6 +83,7 @@ pub fn read(container: &Rec) -> Option<Info> {
         // when soundIdRef names a sound to play.
         stop_sound: flags & 0x02 != 0 && sound == 0,
         show_returns: flags & 0x04 != 0,
+        sound,
         link_type: atom.u8(12)?,
         name,
     })
@@ -153,6 +155,15 @@ pub fn hyperlink(info: &Info, targets: &HashMap<u32, String>, budget: &Cell<usiz
 
 // The write side.
 
+/// What the export report names for an action sound the file can't hold.
+pub(crate) const LOST_SOUND: &str = "click action sounds that aren't embedded WAV or AIFF";
+
+/// The sound id `h` plays, from `sounds`, and whether it has a sound that can't be written.
+pub(crate) fn sound_id(h: &Hyperlink, sounds: &mut crate::sound::Collection) -> (Option<u32>, bool) {
+    let id = h.sound.and_then(|m| sounds.id(m));
+    (id, h.sound.is_some() && id.is_none())
+}
+
 /// The text range a text action covers (`TextInteractiveInfoAtom`).
 pub(crate) const TEXT_INTERACTIVE_INFO: u16 = rt::TEXT_INTERACTIVE_INFO_ATOM;
 const EX_OBJ_LIST_ATOM: u16 = 0x040A;
@@ -186,9 +197,10 @@ impl Links {
         id
     }
 
-    /// The `InteractiveInfoContainer` for a link, click (instance 0) or mouse over (1); `None` when
-    /// its target can't be written (a slide not in the file).
-    pub fn info(&mut self, h: &Hyperlink, instance: u16) -> Option<Vec<u8>> {
+    /// The `InteractiveInfoContainer` for a link, click (instance 0) or mouse over (1), with the
+    /// id of its sound in the document's collection; `None` when its target can't be written (a
+    /// slide not in the file).
+    pub fn info(&mut self, h: &Hyperlink, instance: u16, sound: Option<u32>) -> Option<Vec<u8>> {
         let mut a = [0u8; 16];
         let mut name = None;
         let (action, jump, link_to, link) = match &h.action {
@@ -214,6 +226,7 @@ impl Links {
                 (CUSTOM_SHOW, 0, 6, 0)
             }
         };
+        a[0..4].copy_from_slice(&sound.unwrap_or(0).to_le_bytes());
         a[4..8].copy_from_slice(&link.to_le_bytes());
         (a[8], a[10], a[12]) = (action, jump, link_to);
         let returns = matches!(h.action, Action::CustomShow { returns: true, .. });

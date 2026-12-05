@@ -83,6 +83,7 @@ impl Fonts {
 pub(crate) struct TextCtx<'a> {
     pub fonts: &'a mut Fonts,
     pub links: &'a mut crate::link::Links,
+    pub sounds: &'a mut crate::sound::Collection,
     pub scheme: &'a ColorScheme,
     /// The theme's heading and body fonts, for `+mj-lt`, `+mn-ea` and the like.
     pub theme: &'a FontScheme,
@@ -518,7 +519,11 @@ pub(crate) fn text_block(text: &TextBody, text_type: u32, inherited: &dyn Fn(u8)
         b
     });
     for (start, end, hover, h) in links {
-        if let Some(info) = cx.links.info(h, u16::from(hover)) {
+        let (sound, lost) = crate::link::sound_id(h, cx.sounds);
+        if lost {
+            cx.lost.push(crate::link::LOST_SOUND);
+        }
+        if let Some(info) = cx.links.info(h, u16::from(hover), sound) {
             out.push(info);
             out.push(atom(crate::link::TEXT_INTERACTIVE_INFO, u16::from(hover), &le32(&[start, end])));
         }

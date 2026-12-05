@@ -712,8 +712,8 @@ impl<'a> Ctx<'a> {
             xfrm: Some(xfrm(&anchor, map, rot, raw.flip_h, raw.flip_v)),
             descr: props.string(prop::DESCRIPTION).unwrap_or_default(),
             hidden: props.flag(prop::GROUP_BOOLS, 1).unwrap_or(false),
-            click: raw.click.as_ref().and_then(|i| crate::link::hyperlink(i, &self.link_targets, &self.link_budget)),
-            hover: raw.hover.as_ref().and_then(|i| crate::link::hyperlink(i, &self.link_targets, &self.link_budget)),
+            click: raw.click.as_ref().and_then(|i| self.action(i)),
+            hover: raw.hover.as_ref().and_then(|i| self.action(i)),
             ..Default::default()
         };
         if !scope.master {
@@ -1006,7 +1006,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn text_body(&self, block: &TextBlock, scope: &Scope, props: &Props) -> TextBody {
+    fn text_body(&mut self, block: &TextBlock, scope: &Scope, props: &Props) -> TextBody {
         let inset = |id, d: f64| props.get(id).map_or(d, |v| f64::from(v as i32) / EMU).max(0.0);
         let body = BodyProps {
             inset_l: Some(inset(prop::TEXT_LEFT, 7.2)),
@@ -1029,7 +1029,7 @@ impl<'a> Ctx<'a> {
         TextBody { body, paragraphs: self.paragraphs(block, scope), ..Default::default() }
     }
 
-    fn paragraphs(&self, block: &TextBlock, scope: &Scope) -> Vec<Paragraph> {
+    fn paragraphs(&mut self, block: &TextBlock, scope: &Scope) -> Vec<Paragraph> {
         let chars = &block.chars;
         let total = chars.len();
         let fields: HashMap<usize, FieldKind> = block.fields.iter().map(|(p, k)| (*p as usize, *k)).collect();
@@ -1073,13 +1073,21 @@ impl<'a> Ctx<'a> {
         cuts.dedup();
         // Each run in a range holds its own copy of the action, so each copy is charged to the
         // link-target budget: a range split into many runs can't copy one target over and over.
+        // The actions' sounds, added as media before the runs copy the actions.
+        let sounds: HashMap<u32, Option<MediaId>> = clicks
+            .iter()
+            .chain(&overs)
+            .map(|r| r.2.sound)
+            .filter(|&id| id != 0)
+            .collect::<HashSet<u32>>()
+            .into_iter()
+            .map(|id| (id, self.sounds.media(&mut self.p, id)))
+            .collect();
         let link_at = |ranges: &[(usize, usize, &crate::link::Info)], i: usize| {
-            ranges
-                .partition_point(|r| r.0 <= i)
-                .checked_sub(1)
-                .and_then(|k| ranges.get(k))
-                .filter(|r| i < r.1)
-                .and_then(|r| crate::link::hyperlink(r.2, &self.link_targets, &self.link_budget))
+            let r = ranges.partition_point(|r| r.0 <= i).checked_sub(1).and_then(|k| ranges.get(k)).filter(|r| i < r.1)?;
+            let mut h = crate::link::hyperlink(r.2, &self.link_targets, &self.link_budget)?;
+            h.sound = sounds.get(&r.2.sound).copied().flatten();
+            Some(h)
         };
         let mut out = vec![];
         let mut start = 0usize;
@@ -1182,6 +1190,15 @@ impl<'a> Ctx<'a> {
     /// `block`'s text, as (begin, end, action): inside the text, sorted, and not overlapping (a
     /// range that overlaps an earlier one is left out), so a run's action is a binary search. No
     /// target is copied here; each run that takes the action copies it.
+    /// The action `info` performs, with its sound.
+    fn action(&mut self, info: &crate::link::Info) -> Option<craft_pptx::text::Hyperlink> {
+        let mut h = crate::link::hyperlink(info, &self.link_targets, &self.link_budget)?;
+        if info.sound != 0 {
+            h.sound = self.sounds.media(&mut self.p, info.sound);
+        }
+        Some(h)
+    }
+
     fn text_links<'b>(&self, block: &'b TextBlock, instance: u16) -> Vec<(usize, usize, &'b crate::link::Info)> {
         let chars = &block.chars;
         // A boundary between a high and a low surrogate would split one character.
