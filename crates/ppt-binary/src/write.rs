@@ -55,11 +55,16 @@ pub fn export_report(p: &Presentation) -> Result<(Vec<u8>, Vec<String>), WriteEr
         fonts: Fonts::default(),
         pictures: Pictures::default(),
         lost: Vec::new(),
+        links: Default::default(),
         drawings: 0,
         shapes_saved: 0,
         next_cluster: 1,
         clusters: Vec::new(),
     };
+    for (i, s) in p.slides.iter().enumerate() {
+        let i = i as u32;
+        w.links.slides.insert(s.id, (FIRST_SLIDE_ID + i, i + 1));
+    }
     w.fonts.index(&p.masters[0].theme.fonts.minor.latin);
     w.fonts.index(&p.masters[0].theme.fonts.major.latin);
     let bytes = w.write()?;
@@ -71,6 +76,7 @@ pub(crate) struct Writer<'a> {
     pub fonts: Fonts,
     pub pictures: Pictures,
     pub lost: Vec<String>,
+    pub links: crate::link::Links,
     /// Drawings written so far (each one an OfficeArt drawing id) and their shapes.
     drawings: u32,
     shapes_saved: u32,
@@ -220,6 +226,12 @@ impl Writer<'_> {
         if !pictures.is_empty() {
             streams.push(("Pictures", &pictures));
         }
+        let summary = crate::props::summary(self.p);
+        // The document's identifier: a digest of its records, so the same deck gets the same one.
+        let id = <md4::Md4 as md4::Digest>::digest(&stream).into();
+        let doc_summary = crate::props::doc_summary(self.p, &self.links.targets, id);
+        streams.push((crate::props::SUMMARY_STREAM, &summary));
+        streams.push((crate::props::DOC_SUMMARY_STREAM, &doc_summary));
         let file = craft_cfb::write_streams(craft_cfb::Version::V3, &streams).map_err(|e| WriteError::Cfb(e.to_string()))?;
         // A compound file with 512-byte sectors holds at most 2 GB.
         if file.len() > 1 << 31 {
@@ -243,7 +255,7 @@ impl Writer<'_> {
         let m0 = &p.masters[0];
         let scheme = m0.scheme();
         let default_style = {
-            let mut cx = TextCtx { fonts: &mut self.fonts, scheme: &scheme, theme: &m0.theme.fonts, lost: vec![] };
+            let mut cx = TextCtx { fonts: &mut self.fonts, links: &mut self.links, scheme: &scheme, theme: &m0.theme.fonts, lost: vec![] };
             let style = text::master_style(4, &p.default_text_style, None, &mut cx);
             (style, cx.lost)
         };
@@ -274,12 +286,13 @@ impl Writer<'_> {
         if let Some(b) = self.pictures.bstore() {
             dgg_kids.push(b);
         }
-        let mut parts = vec![
-            atom_ver(1, rt::DOCUMENT_ATOM, 0, &doc_atom),
+        let mut parts = vec![atom_ver(1, rt::DOCUMENT_ATOM, 0, &doc_atom)];
+        parts.extend(self.links.list());
+        parts.extend([
             environment,
             container(rt::DRAWING_GROUP, 0, &[container(rt::DGG_CONTAINER, 0, &dgg_kids)]),
             container(rt::SLIDE_LIST_WITH_TEXT, 1, &masters),
-        ];
+        ]);
         if !numbering.is_empty() {
             parts.push(container(rt::LIST, 0, &[draw::ppt9_tag(numbering)]));
         }
@@ -306,7 +319,7 @@ impl Writer<'_> {
         }
         let drawing = d.finish(self, m.background.as_ref());
         let colors = m.scheme();
-        let mut cx = TextCtx { fonts: &mut self.fonts, scheme: &colors, theme: &m.theme.fonts, lost: vec![] };
+        let mut cx = TextCtx { fonts: &mut self.fonts, links: &mut self.links, scheme: &colors, theme: &m.theme.fonts, lost: vec![] };
         // Title and body, with the master's title, body, date, slide number and footer.
         let mut kids = vec![slide_atom(1, &[1, 2, 7, 9, 8, 0, 0, 0], 0, 0, 0), atom(rt::COLOR_SCHEME, 1, &scheme)];
         for (instance, style) in [

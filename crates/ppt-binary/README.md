@@ -9,6 +9,7 @@ on `craft-cfb` for the compound file.
 | [MS-PPT] PowerPoint (.ppt) Binary File Format (Microsoft Open Specifications) | the Current User stream, the edit chain and persist directories, documents, masters, slides, notes, text and its styles, headers and footers |
 | [MS-ODRAW] Office Drawing Binary File Formats | shapes, their property tables and geometry, the BLIP store and its pictures |
 | [MS-CFB] Compound File Binary File Format | through `craft-cfb` |
+| [MS-OLEPS] and [MS-OSHARED] property sets | the document properties and the document's hyperlink list |
 
 ```rust
 // Not a compound file: an error, never a panic.
@@ -34,21 +35,25 @@ assert!(craft_ppt_binary::import(b"not a .ppt", &craft_pptx::Plain).is_err());
   programs and media, and "stop other sounds". Macros, OLE verbs, the sound to play and links to a
   specific slide (whose location format [MS-PPT] doesn't give) are left out. Actions copy at most
   16 MiB of link targets, show names and program paths in all; actions past that are left out.
+- The document properties (title, subject, author, keywords, comments, category, company, last
+  author, revision, creation and save times) are read from the summary information streams.
 - `export(&presentation)` writes a `.ppt` file, and `export_report` also names what the file
   couldn't keep (once each): transitions with no PowerPoint 97 effect, transition sounds and
   lengths other than the three speeds', animations, turned or flipped tables (written upright),
-  table styles, charts, audio and video, ink, links and click actions, freeform geometry (written
-  as its box), preset shapes with no PowerPoint 97 shape type (written as rectangles), adjustments
-  of presets other than a rounded rectangle, shapes on layouts, picture bullets, embedded objects
-  and 3-D models (kept as their picture), shapes with no position, pictures in formats the file
-  can't hold (GIF, WebP, SVG) or past the 4,095 a file can hold, and page sizes outside 1 to 56
-  inches. The file is written as one edit: masters with their colour scheme, text styles,
-  background and shapes; slides with their shapes, groups, rotation, flips and hidden flags, fills
-  (solid, gradients of any number of colours, picture), lines, shadows, pictures (PNG, JPEG, TIFF,
-  BMP, EMF and WMF), tables (cells and borders as a table group), placeholders, their layout's
-  background and colour map, and text with its formatting and numbering written out; the
-  document's header and footer settings, notes pages, hidden slides and transitions. A deck of
-  more than 4,094 slides, masters and notes pages together, or a file past 2 GB, is refused
+  table styles, charts, audio and video, ink, freeform geometry (written as its box), preset
+  shapes with no PowerPoint 97 shape type (written as rectangles), adjustments of presets other
+  than a rounded rectangle, shapes on layouts, picture bullets, embedded objects and 3-D models
+  (kept as their picture), shapes with no position, pictures in formats the file can't hold (GIF,
+  WebP, SVG) or past the 4,095 a file can hold, and page sizes outside 1 to 56 inches. The file is
+  written as one edit: masters with their colour scheme, text styles, background and shapes;
+  slides with their shapes, groups, rotation, flips and hidden flags, fills (solid, gradients of
+  any number of colours, picture), lines, shadows, pictures (PNG, JPEG, TIFF, BMP, EMF and WMF),
+  tables (cells and borders as a table group), placeholders, links and click actions on shapes and
+  text (slide jumps included), their layout's background and colour map, and text with its
+  formatting and numbering written out; the document's header and footer settings, notes pages,
+  hidden slides and transitions; and the document properties, slide counts and hyperlink list in
+  the summary information streams, where other readers resolve slide links. A deck of more than
+  4,094 slides, masters and notes pages together, or a file past 2 GB, is refused
   (`WriteError::TooLarge`). `writable_transition(kind, option)` and `writable_preset(name)` tell
   an app beforehand whether a transition or a preset shape will be kept.
 - Damaged files read as far as they can: a broken edit chain falls back to a scan of the edits,

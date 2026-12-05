@@ -12,6 +12,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 
+use craft_pptx::SlideId;
 use craft_pptx::text::{Action, Hyperlink};
 
 use crate::doc::{cstring_units, rt};
@@ -34,6 +35,7 @@ const LT_NEXT_SLIDE: u8 = 0x00;
 const LT_PREVIOUS_SLIDE: u8 = 0x01;
 const LT_FIRST_SLIDE: u8 = 0x02;
 const LT_LAST_SLIDE: u8 = 0x03;
+const LT_SLIDE_NUMBER: u8 = 0x07;
 const LT_URL: u8 = 0x08;
 const LT_OTHER_PRESENTATION: u8 = 0x09;
 const LT_OTHER_FILE: u8 = 0x0A;
@@ -147,4 +149,90 @@ pub fn hyperlink(info: &Info, targets: &HashMap<u32, String>, budget: &Cell<usiz
         Planned::Program(path) => Action::Program { path: copy(path)? },
     };
     Some(Hyperlink { action, tooltip: String::new(), highlight_click: false, sound: None, stop_sound: info.stop_sound, zoom_return: None })
+}
+
+// The write side.
+
+/// The text range a text action covers (`TextInteractiveInfoAtom`).
+pub(crate) const TEXT_INTERACTIVE_INFO: u16 = rt::TEXT_INTERACTIVE_INFO_ATOM;
+const EX_OBJ_LIST_ATOM: u16 = 0x040A;
+/// `CString` instances in an `ExHyperlinkContainer`.
+const FRIENDLY_NAME: u16 = 0;
+const TARGET: u16 = 1;
+const LOCATION: u16 = 3;
+/// `InteractiveInfoAtom` flag bits: fAnimated, fStopSound, fCustomShowReturn.
+const ANIMATED: u8 = 0x1;
+const STOP_SOUND: u8 = 0x2;
+const CUSTOM_SHOW_RETURN: u8 = 0x4;
+
+/// The document's hyperlink list being written, and the slides' file ids by model id.
+#[derive(Default)]
+pub(crate) struct Links {
+    list: Vec<Vec<u8>>,
+    /// Each link's target and location, for the document's `_PID_HLINKS` list.
+    pub targets: Vec<(String, String)>,
+    pub slides: HashMap<SlideId, (u32, u32)>,
+}
+
+impl Links {
+    fn hyperlink(&mut self, friendly: &str, target: Option<&str>, location: Option<&str>) -> u32 {
+        let id = self.list.len() as u32 + 1;
+        let text = |inst: u16, s: &str| crate::write::atom(rt::CSTRING, inst, &s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
+        let mut kids = vec![crate::write::atom(rt::EX_HYPERLINK_ATOM, 0, &id.to_le_bytes()), text(FRIENDLY_NAME, friendly)];
+        kids.extend(target.map(|t| text(TARGET, t)));
+        kids.extend(location.map(|l| text(LOCATION, l)));
+        self.list.push(crate::write::container(rt::EX_HYPERLINK, 0, &kids));
+        self.targets.push((target.unwrap_or_default().to_owned(), location.unwrap_or_default().to_owned()));
+        id
+    }
+
+    /// The `InteractiveInfoContainer` for a link, click (instance 0) or mouse over (1); `None` when
+    /// its target can't be written (a slide not in the file).
+    pub fn info(&mut self, h: &Hyperlink, instance: u16) -> Option<Vec<u8>> {
+        let mut a = [0u8; 16];
+        let mut name = None;
+        let (action, jump, link_to, link) = match &h.action {
+            Action::NextSlide => (JUMP, 1, 0, 0),
+            Action::PreviousSlide => (JUMP, 2, 1, 0),
+            Action::FirstSlide => (JUMP, 3, 2, 0),
+            Action::LastSlide => (JUMP, 4, 3, 0),
+            Action::LastViewed => (JUMP, 5, 0xFF, 0),
+            Action::EndShow => (JUMP, 6, 0xFF, 0),
+            Action::Slide { slide } => {
+                let (id, n) = *self.slides.get(slide)?;
+                let title = format!("Slide {n}");
+                (HYPERLINK, 0, LT_SLIDE_NUMBER, self.hyperlink(&title, None, Some(&format!("{id},{n},{title}"))))
+            }
+            Action::Url { url } => (HYPERLINK, 0, LT_URL, self.hyperlink(url, Some(url), None)),
+            Action::Program { path } => {
+                name = Some(path.as_str());
+                (RUN_PROGRAM, 0, 0xFF, 0)
+            }
+            Action::PlayMedia => (MEDIA, 0, 0xFF, 0),
+            Action::CustomShow { name: show, .. } => {
+                name = Some(show.as_str());
+                (CUSTOM_SHOW, 0, 6, 0)
+            }
+        };
+        a[4..8].copy_from_slice(&link.to_le_bytes());
+        (a[8], a[10], a[12]) = (action, jump, link_to);
+        let returns = matches!(h.action, Action::CustomShow { returns: true, .. });
+        a[11] =
+            if h.highlight_click { ANIMATED } else { 0 } | if h.stop_sound { STOP_SOUND } else { 0 } | if returns { CUSTOM_SHOW_RETURN } else { 0 };
+        let mut kids = vec![crate::write::atom(rt::INTERACTIVE_INFO_ATOM, 0, &a)];
+        if let Some(n) = name {
+            kids.push(crate::write::atom(rt::CSTRING, MACRO_NAME, &n.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>()));
+        }
+        Some(crate::write::container(rt::INTERACTIVE_INFO, instance, &kids))
+    }
+
+    /// The document's `ExObjListContainer`, when any link was written.
+    pub fn list(&self) -> Option<Vec<u8>> {
+        if self.list.is_empty() {
+            return None;
+        }
+        let mut kids = vec![crate::write::atom(EX_OBJ_LIST_ATOM, 0, &(self.list.len() as u32).to_le_bytes())];
+        kids.extend(self.list.iter().cloned());
+        Some(crate::write::container(rt::EX_OBJ_LIST, 0, &kids))
+    }
 }

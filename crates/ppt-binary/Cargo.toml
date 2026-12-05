@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+chrono = { workspace = true }
 craft-cfb = { workspace = true }
 craft-codepage = { workspace = true }
 craft-drawingml = { workspace = true }

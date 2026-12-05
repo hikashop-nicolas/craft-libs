@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use craft_pptx::text::{Align, Bullet, ParaProps};
+use craft_pptx::text::{Action, Align, Bullet, Hyperlink, ParaProps};
 use craft_pptx::{
     ColorRef, Defaults, Fill, Line, Paragraph, PhType, Placeholder, Presentation, Rgba, Run, RunProps, Shape, ShapeId, ShapeKind, Size, Slide,
     SlideId, TextBody, Xfrm,
@@ -162,23 +162,12 @@ fn what_the_file_cannot_hold_is_named() {
     let mut ink = shape(1020, [0.0, 0.0, 10.0, 10.0]);
     ink.kind = ShapeKind::Ink { strokes: vec![] };
     s.shapes.push(ink);
-    let mut button = shape(1021, [20.0, 20.0, 10.0, 10.0]);
-    button.click = Some(craft_pptx::text::Hyperlink {
-        action: craft_pptx::text::Action::NextSlide,
-        tooltip: String::new(),
-        highlight_click: false,
-        sound: None,
-        stop_sound: false,
-        zoom_return: None,
-    });
-    s.shapes.push(button);
     let mut gear = shape(1022, [40.0, 20.0, 10.0, 10.0]);
     gear.geom = craft_pptx::Geom::Preset { name: "gear6".into(), adj: vec![] };
     s.shapes.push(gear);
     let written = s.shapes.len();
     let (bytes, lost) = crate::export_report(&p).unwrap();
     assert!(lost.iter().any(|l| l.contains("ink")), "{lost:?}");
-    assert!(lost.iter().any(|l| l.contains("links")), "{lost:?}");
     // A preset PowerPoint 97 has no shape type for is named, and the check says so beforehand.
     assert!(lost.iter().any(|l| l.contains("rectangles")), "{lost:?}");
     assert!(!crate::writable_preset("gear6") && crate::writable_preset("rightArrow"));
@@ -193,6 +182,46 @@ fn what_the_file_cannot_hold_is_named() {
     }
     let (_, clean) = crate::export_report(&deck()).unwrap();
     assert!(clean.is_empty(), "{clean:?}");
+}
+
+fn link(action: Action) -> Hyperlink {
+    Hyperlink { action, tooltip: String::new(), highlight_click: true, sound: None, stop_sound: false, zoom_return: None }
+}
+
+#[test]
+fn links_and_actions_on_shapes_and_text_read_back() {
+    let mut p = deck();
+    let second = p.slides[1].id;
+    let s = Arc::make_mut(&mut p.slides[0]);
+    let mut button = shape(1021, [20.0, 20.0, 10.0, 10.0]);
+    button.click = Some(link(Action::Slide { slide: second }));
+    button.hover = Some(link(Action::Url { url: "https://example.com/a".into() }));
+    s.shapes.push(button);
+    let mut back_button = shape(1022, [40.0, 20.0, 10.0, 10.0]);
+    back_button.click = Some(link(Action::PreviousSlide));
+    s.shapes.push(back_button);
+    // A run in a free text box, and one in the title, which is outline text.
+    let tb = s.shapes.iter_mut().find(|sh| sh.id == ShapeId(1002)).unwrap();
+    tb.text.as_mut().unwrap().paragraphs[0].runs[1].props.link = Some(link(Action::Url { url: "mailto:a@example.com".into() }));
+    let title = s.shapes.iter_mut().find(|sh| sh.id == ShapeId(1001)).unwrap();
+    title.text.as_mut().unwrap().paragraphs[0].runs[0].props.hover = Some(link(Action::Program { path: "notes.txt".into() }));
+    let (bytes, lost) = crate::export_report(&p).unwrap();
+    assert!(lost.is_empty(), "{lost:?}");
+    let back = read(&bytes);
+    let s = &back.slides[0];
+    let button = find(s, |sh| sh.name == "Shape 1021");
+    // The reader leaves slide jumps out; the file names the slide where other readers find it.
+    let file = craft_cfb::CompoundFile::open(&bytes).unwrap();
+    let (list, ..) = crate::props::doc_summary_for_tests(&file.read_path_capped(crate::props::DOC_SUMMARY_STREAM, 1 << 20).unwrap());
+    assert!(list.iter().any(|(t, l)| t.is_empty() && l.contains(",2,")), "{list:?}");
+    assert_eq!(button.hover.as_ref().map(|h| &h.action), Some(&Action::Url { url: "https://example.com/a".into() }));
+    assert_eq!(find(s, |sh| sh.name == "Shape 1022").click.as_ref().map(|h| &h.action), Some(&Action::PreviousSlide));
+    let runs = |sh: &Shape| sh.text.as_ref().unwrap().paragraphs.iter().flat_map(|p| p.runs.clone()).collect::<Vec<_>>();
+    let tb = runs(find(s, |sh| sh.name == "Shape 1002"));
+    let linked: Vec<&str> = tb.iter().filter(|r| r.props.link.is_some()).map(|r| r.text.as_str()).collect();
+    assert_eq!(linked, ["bold"]);
+    let title = runs(find(s, |sh| sh.ph_type() == Some(PhType::Title)));
+    assert!(title.iter().all(|r| r.props.hover.as_ref().map(|h| &h.action) == Some(&Action::Program { path: "notes.txt".into() })));
 }
 
 #[test]
@@ -532,4 +561,53 @@ fn cell_rectangles_on_top_of_each_other_stay_a_group() {
     right[1].xfrm = Some(Xfrm::new(50.0, 20.0, 50.0, 20.0));
     let t = crate::table::from_shapes(&[under, right[0].clone(), tall, right[1].clone()], None).expect("a table");
     assert!(t.n_rows() == 2 && t.rows[1].cells[0].v_merge, "{:?}", t.rows);
+}
+
+#[test]
+fn document_properties_read_back() {
+    let mut p = deck();
+    p.props = craft_pptx::Properties {
+        title: "Quarterly Review".into(),
+        subject: "Sales".into(),
+        author: "Zoë Writer".into(),
+        keywords: "a, b".into(),
+        comments: "Draft".into(),
+        category: "Report".into(),
+        company: "Example Ltd".into(),
+        created: "2024-05-06T07:08:09Z".into(),
+        modified: "2024-06-07T08:09:10Z".into(),
+        last_modified_by: "Editor".into(),
+        revision: 3,
+    };
+    assert_eq!(read(&crate::export(&p).unwrap()).props, p.props);
+    // Text outside code page 1252 still reads back.
+    p.props.title = "Отчёт 报告".into();
+    assert_eq!(read(&crate::export(&p).unwrap()).props.title, p.props.title);
+}
+
+#[test]
+fn the_document_lists_its_links_in_order_with_its_slide_counts() {
+    let mut p = deck();
+    let second = p.slides[1].id;
+    Arc::make_mut(&mut p.slides[1]).hidden = true;
+    let s = Arc::make_mut(&mut p.slides[0]);
+    for (i, action) in
+        [Action::Url { url: "https://example.com/".into() }, Action::Slide { slide: second }, Action::NextSlide].into_iter().enumerate()
+    {
+        let mut sh = shape(1030 + i as u32, [20.0 * i as f64, 20.0, 10.0, 10.0]);
+        sh.click = Some(link(action));
+        s.shapes.push(sh);
+    }
+    let bytes = crate::export(&p).unwrap();
+    let file = craft_cfb::CompoundFile::open(&bytes).unwrap();
+    let (links, slides, hidden, guid_first) =
+        crate::props::doc_summary_for_tests(&file.read_path_capped(crate::props::DOC_SUMMARY_STREAM, 1 << 20).unwrap());
+    // One entry per hyperlink the document holds, URL first as written; jumps have none.
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0].0, "https://example.com/");
+    assert!(links[1].0.is_empty() && links[1].1.contains(",2,"), "{links:?}");
+    assert_eq!(slides, Some(p.slides.len() as u32));
+    assert_eq!(hidden, Some(1));
+    // LibreOffice drops the list's last link unless a document identifier comes before it.
+    assert!(guid_first);
 }

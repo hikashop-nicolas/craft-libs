@@ -236,7 +236,7 @@ impl<'p> Drawing<'p> {
         let text = notes.cloned().unwrap_or_default();
         let scheme = self.page.scheme.clone();
         let fonts = self.page.master.theme.fonts.clone();
-        let mut cx = TextCtx { fonts: &mut w.fonts, scheme: &scheme, theme: &fonts, lost: vec![] };
+        let mut cx = TextCtx { fonts: &mut w.fonts, links: &mut w.links, scheme: &scheme, theme: &fonts, lost: vec![] };
         let base = |_: u8| LevelStyle { run: RunProps { size: Some(12.0), ..Default::default() }, para: ParaProps::default() };
         let block = text::text_block(&text, ty::NOTES, &base, &mut cx);
         for l in std::mem::take(&mut cx.lost) {
@@ -316,10 +316,6 @@ impl<'p> Drawing<'p> {
             w.lose("shapes with no position");
             return None;
         };
-        // InteractiveInfo atoms aren't written yet (text links are named where the text is written).
-        if sh.click.is_some() || sh.hover.is_some() {
-            w.lose("links and click actions");
-        }
         match &sh.kind {
             ShapeKind::Group { children, child: space } => {
                 if depth >= MAX_GROUP_DEPTH {
@@ -343,6 +339,10 @@ impl<'p> Drawing<'p> {
                     head.push(fopt(props));
                 }
                 head.push(anchor(&x, in_group));
+                let actions = actions(w, sh);
+                if !actions.is_empty() {
+                    head.push(container(rt::CLIENT_DATA, 0, &actions));
+                }
                 let mut parts = vec![container(rt::SP_CONTAINER, 0, &head)];
                 for c in children {
                     if let Some(r) = self.record(w, c, Some(()), depth + 1) {
@@ -547,7 +547,8 @@ impl<'p> Drawing<'p> {
         }
         let mut kids = vec![fsp(shape_type, spid, flags), fopt(props), anchor(x, in_group)];
         // The client data's records, and the text box.
-        let mut client = vec![];
+        // Its click and mouse-over actions come before the placeholder atom.
+        let mut client = actions(w, sh);
         let mut textbox = None;
         if let Some(ph) = ph {
             let kind = if is_master { master_ph_kind(ph.kind) } else { slide_ph_kind(ph.kind) };
@@ -615,7 +616,7 @@ impl<'p> Drawing<'p> {
                 out
             };
             let scheme = page.scheme.clone();
-            let mut cx = TextCtx { fonts: &mut w.fonts, scheme: &scheme, theme: &master.theme.fonts, lost: vec![] };
+            let mut cx = TextCtx { fonts: &mut w.fonts, links: &mut w.links, scheme: &scheme, theme: &master.theme.fonts, lost: vec![] };
             let text::Block { records: block, style9 } = text::text_block(t, text_type, &inherited, &mut cx);
             for l in std::mem::take(&mut cx.lost) {
                 w.lose(l);
@@ -1008,6 +1009,11 @@ fn body_props(
     if a != 0 {
         props.push(Prop::new(prop::ANCHOR_TEXT, a));
     }
+}
+
+/// A shape's click and mouse-over `InteractiveInfo` records.
+fn actions(w: &mut Writer, sh: &Shape) -> Vec<Vec<u8>> {
+    [(&sh.click, 0), (&sh.hover, 1)].into_iter().filter_map(|(h, i)| w.links.info(h.as_ref()?, i)).collect()
 }
 
 fn rotation_prop(props: &mut Vec<Prop>, x: &Xfrm) {
