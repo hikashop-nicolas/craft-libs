@@ -121,7 +121,6 @@ impl Writer<'_> {
             (!p.sections.is_empty(), "sections"),
             (p.handout_master.is_some(), "the handout master"),
             (!p.embedded_fonts.is_empty(), "embedded fonts"),
-            (p.props != craft_pptx::Properties::default(), "document properties"),
         ] {
             if has {
                 self.lose(what);

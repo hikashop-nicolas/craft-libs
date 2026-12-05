@@ -999,7 +999,9 @@ fn document_properties_read_back() {
         last_modified_by: "Editor".into(),
         revision: 3,
     };
-    assert_eq!(read(&crate::export(&p).unwrap()).props, p.props);
+    let (bytes, lost) = crate::export_report(&p).unwrap();
+    assert!(lost.is_empty(), "written, so not reported: {lost:?}");
+    assert_eq!(read(&bytes).props, p.props);
     // Text outside code page 1252 still reads back.
     p.props.title = "Отчёт 报告".into();
     assert_eq!(read(&crate::export(&p).unwrap()).props.title, p.props.title);
