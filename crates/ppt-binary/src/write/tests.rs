@@ -548,4 +548,15 @@ fn cell_rectangles_on_top_of_each_other_stay_a_group() {
     let mut side = cell("b");
     side.xfrm = Some(Xfrm::new(50.0, 0.0, 50.0, 20.0));
     assert!(crate::table::from_shapes(&[cell("a"), side], None).is_some_and(|t| t.n_cols() == 2));
+    // A merge with the empty cells it covers still kept under it, as PowerPoint saves them.
+    let mut tall = cell("tall");
+    tall.xfrm = Some(Xfrm::new(0.0, 0.0, 50.0, 40.0));
+    let mut under = cell("");
+    under.xfrm = Some(Xfrm::new(0.0, 20.0, 50.0, 20.0));
+    under.text = None;
+    let mut right = [cell("b"), cell("c")];
+    right[0].xfrm = Some(Xfrm::new(50.0, 0.0, 50.0, 20.0));
+    right[1].xfrm = Some(Xfrm::new(50.0, 20.0, 50.0, 20.0));
+    let t = crate::table::from_shapes(&[under, right[0].clone(), tall, right[1].clone()], None).expect("a table");
+    assert!(t.n_rows() == 2 && t.rows[1].cells[0].v_merge, "{:?}", t.rows);
 }

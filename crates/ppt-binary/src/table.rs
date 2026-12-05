@@ -76,8 +76,8 @@ pub(crate) fn from_shapes(children: &[Shape], heights: Option<&[f64]>) -> Option
     if nr * nc > craft_pptx::table::MAX_CELLS {
         return None;
     }
-    // Grid cells a cell shape already holds: two shapes on one is not a table.
-    let mut claimed = vec![false; nr * nc];
+    // The grid area of the cell shape holding each grid cell (0: none yet).
+    let mut claimed = vec![0usize; nr * nc];
     let mut t = Table {
         cols: xs.windows(2).map(|w| w[1] - w[0]).collect(),
         rows: ys.windows(2).map(|w| Row { height: w[1] - w[0], cells: vec![Cell::new(""); nc] }).collect(),
@@ -87,17 +87,28 @@ pub(crate) fn from_shapes(children: &[Shape], heights: Option<&[f64]>) -> Option
         ..Default::default()
     };
     // Cells no shape covers stay empty; a shape over several grid cells is a merge.
-    for (s, x) in &cells {
-        let (Some(c0), Some(c1), Some(r0), Some(r1)) = (at(&xs, x.x), at(&xs, x.x + x.w), at(&ys, x.y), at(&ys, x.y + x.h)) else { continue };
-        if c1 <= c0 || r1 <= r0 {
-            continue;
-        }
-        for r in r0..r1 {
-            for c in c0..c1 {
-                if std::mem::replace(&mut claimed[r * nc + c], true) {
-                    return None;
-                }
+    // Larger cells first: PowerPoint keeps the cells a merge covers as empty shapes under it.
+    let mut placed: Vec<(&Shape, [usize; 4])> = cells
+        .iter()
+        .filter_map(|(s, x)| {
+            let (c0, c1, r0, r1) = (at(&xs, x.x)?, at(&xs, x.x + x.w)?, at(&ys, x.y)?, at(&ys, x.y + x.h)?);
+            (c1 > c0 && r1 > r0).then_some((*s, [c0, c1, r0, r1]))
+        })
+        .collect();
+    placed.sort_by_key(|(_, [c0, c1, r0, r1])| std::cmp::Reverse((c1 - c0) * (r1 - r0)));
+    for (s, [c0, c1, r0, r1]) in placed {
+        let area = (c1 - c0) * (r1 - r0);
+        let slots = || (r0..r1).flat_map(move |r| (c0..c1).map(move |c| r * nc + c));
+        if slots().any(|i| claimed[i] != 0) {
+            // An empty cell inside a larger one is a merged-away cell; any other overlap is not a table.
+            let empty = s.text.as_ref().is_none_or(|t| t.text().trim().is_empty());
+            if empty && slots().all(|i| claimed[i] > area) {
+                continue;
             }
+            return None;
+        }
+        for i in slots() {
+            claimed[i] = area;
         }
         let mut cell = Cell { grid_span: (c1 - c0) as u32, row_span: (r1 - r0) as u32, ..Cell::new("") };
         let mut text = s.text.clone().unwrap_or_default();
