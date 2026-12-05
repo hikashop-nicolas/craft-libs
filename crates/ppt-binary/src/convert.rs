@@ -1186,10 +1186,6 @@ impl<'a> Ctx<'a> {
         out
     }
 
-    /// The actions of `instance` ([`crate::link::CLICK`] or [`crate::link::OVER`]) on ranges of
-    /// `block`'s text, as (begin, end, action): inside the text, sorted, and not overlapping (a
-    /// range that overlaps an earlier one is left out), so a run's action is a binary search. No
-    /// target is copied here; each run that takes the action copies it.
     /// The action `info` performs, with its sound.
     fn action(&mut self, info: &crate::link::Info) -> Option<craft_pptx::text::Hyperlink> {
         let mut h = crate::link::hyperlink(info, &self.link_targets, &self.link_budget)?;
@@ -1199,6 +1195,10 @@ impl<'a> Ctx<'a> {
         Some(h)
     }
 
+    /// The actions of `instance` ([`crate::link::CLICK`] or [`crate::link::OVER`]) on ranges of
+    /// `block`'s text, as (begin, end, action): inside the text, sorted, and not overlapping (a
+    /// range that overlaps an earlier one is left out), so a run's action is a binary search. No
+    /// target is copied here; each run that takes the action copies it.
     fn text_links<'b>(&self, block: &'b TextBlock, instance: u16) -> Vec<(usize, usize, &'b crate::link::Info)> {
         let chars = &block.chars;
         // A boundary between a high and a low surrogate would split one character.
