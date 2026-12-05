@@ -172,6 +172,8 @@ struct Outline {
     at: usize,
     block: Vec<u8>,
     style9: Option<Vec<u8>>,
+    /// The shape with its text and numbering kept in it, for a block the outline can't take.
+    inline: Vec<u8>,
 }
 
 /// A slide's outline text block: its type, records and numbering.
@@ -181,15 +183,30 @@ pub(crate) struct OutlineBlock {
     pub style9: Option<Vec<u8>>,
 }
 
+/// Whether a slide atom placeholder slot holds title text (`Some(true)`), body text
+/// (`Some(false)`) or no outline text.
+fn slot_takes_title(kind: u8) -> Option<bool> {
+    match kind {
+        0x0D | 0x0F | 0x11 => Some(true),  // title, centred title, vertical title
+        0x0E | 0x10 | 0x12 => Some(false), // body, subtitle, vertical body
+        _ => None,
+    }
+}
+
 /// A `ProgTags` holding PowerPoint 2000 records (`___PPT9`), as shapes and the document carry them.
 pub(crate) fn ppt9_tag(records: &[Vec<u8>]) -> Vec<u8> {
-    let name: Vec<u8> = "___PPT9".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    binary_tag("___PPT9", records)
+}
+
+/// A `ProgTags` holding one binary tag `name` with `records`.
+pub(crate) fn binary_tag(name: &str, records: &[Vec<u8>]) -> Vec<u8> {
+    let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let tag = container(rt::PROG_BINARY_TAG, 0, &[atom(rt::CSTRING, 0, &name), atom(rt::BINARY_TAG_DATA, 0, &records.concat())]);
     container(rt::PROG_TAGS, 0, &[tag])
 }
 
 /// Outline text blocks a slide can have ([MS-PPT] `SlidePersistAtom.cTexts`).
-const MAX_OUTLINE: usize = 8;
+const MAX_OUTLINE: usize = 6;
 
 impl<'p> Drawing<'p> {
     pub fn new(w: &mut Writer, page: Page<'p>) -> Self {
@@ -222,8 +239,10 @@ impl<'p> Drawing<'p> {
     /// A notes page (or, with no text, the notes master): the slide image and the notes body.
     pub fn notes_page(&mut self, w: &mut Writer, width: f64, height: f64, notes: Option<&TextBody>) {
         let master = notes.is_none();
-        let image = Xfrm::new(width * 0.15, height * 0.08, width * 0.7, height * 0.37);
-        let body = Xfrm::new(width * 0.1, height * 0.5, width * 0.8, height * 0.4);
+        // Where the notes master puts the slide image and the notes, else the usual places.
+        let at = |k: PhType| self.page.master.shapes.iter().find(|s| s.ph_type() == Some(k)).and_then(|s| s.xfrm);
+        let image = at(PhType::SlideImage).unwrap_or_else(|| Xfrm::new(width * 0.15, height * 0.08, width * 0.7, height * 0.37));
+        let body = at(PhType::Body).unwrap_or_else(|| Xfrm::new(width * 0.1, height * 0.5, width * 0.8, height * 0.4));
         let spid = self.spid(w);
         let mut kids = vec![fsp(RECT, spid, 0xA00), fopt(vec![Prop::new(prop::FILL_BOOLS, 0x0010_0000), Prop::new(prop::LINE_BOOLS, 0x0008_0008)])];
         kids.push(client_anchor(&image));
@@ -253,34 +272,39 @@ impl<'p> Drawing<'p> {
         self.shapes.push(container(rt::SP_CONTAINER, 0, &kids));
     }
 
-    /// The slide's outline text blocks, titles first as the layout's placeholder list has them,
-    /// each numbered by its place; past [`MAX_OUTLINE`] the text goes back in its shape.
-    pub fn take_outline(&mut self, w: &mut Writer) -> Vec<OutlineBlock> {
-        let mut blocks = std::mem::take(&mut self.outline);
-        blocks.sort_by_key(|b| !b.title);
+    /// The slide's outline text blocks: block i is the text of the i-th title or body slot of
+    /// `slots`, the slide atom's placeholder list ([MS-PPT] SlideListWithTextContainer). Blocks
+    /// fill the slots in order while each slot finds one of its kind, at most [`MAX_OUTLINE`];
+    /// the other texts stay in their shapes.
+    pub fn take_outline(&mut self, slots: &[u8]) -> Vec<OutlineBlock> {
+        let mut blocks: Vec<Option<Outline>> = std::mem::take(&mut self.outline).into_iter().map(Some).collect();
         let mut out = vec![];
-        for (i, Outline { at, mut block, style9, text_type, .. }) in blocks.into_iter().enumerate() {
+        for (i, slot) in slots.iter().filter_map(|k| slot_takes_title(*k)).take(MAX_OUTLINE).enumerate() {
+            let Some(Outline { at, mut block, style9, text_type, .. }) =
+                blocks.iter_mut().find(|b| b.as_ref().is_some_and(|b| b.title == slot)).and_then(Option::take)
+            else {
+                break;
+            };
             let Some(rec) = self.shapes.get_mut(at) else { continue };
             // The shape ends with its ClientTextbox holding the 4-byte OutlineTextRefAtom.
-            let tail = rec.len().saturating_sub(20);
-            if i < MAX_OUTLINE {
-                rec[tail + 16..].copy_from_slice(&(i as u32).to_le_bytes());
-                if let Some(h) = block.get_mut(..2) {
-                    h.copy_from_slice(&((i as u16) << 4).to_le_bytes());
-                }
-                out.push(OutlineBlock { text_type, block, style9 });
-            } else {
-                // Kept in the shape, without its numbering: the client data is written already.
-                if style9.is_some() {
-                    w.lose("numbering in more than eight title and body placeholders on a slide (written as bullets)");
-                }
-                rec.truncate(tail);
-                rec.extend(container(rt::CLIENT_TEXTBOX, 0, &[block]));
-                let len = (rec.len() - 8) as u32;
-                rec[4..8].copy_from_slice(&len.to_le_bytes());
+            let tail = rec.len().saturating_sub(4);
+            rec[tail..].copy_from_slice(&(i as u32).to_le_bytes());
+            if let Some(h) = block.get_mut(..2) {
+                h.copy_from_slice(&((i as u16) << 4).to_le_bytes());
+            }
+            out.push(OutlineBlock { text_type, block, style9 });
+        }
+        for b in blocks.into_iter().flatten() {
+            if let Some(rec) = self.shapes.get_mut(b.at) {
+                *rec = b.inline;
             }
         }
         out
+    }
+
+    /// The top-level shapes written so far.
+    pub fn shape_count(&self) -> usize {
+        self.shapes.len()
     }
 
     /// The `DrawingContainer`: the patriarch group with the shapes, then the background shape.
@@ -361,8 +385,18 @@ impl<'p> Drawing<'p> {
     fn table(&mut self, w: &mut Writer, sh: &Shape, t: &craft_pptx::Table, x: &Xfrm, in_group: bool) -> Option<Vec<u8>> {
         let flat = Xfrm { rot: 0.0, flip_h: false, flip_v: false, ..*x };
         // Hand-built tables may have short rows; the writer needs a full grid.
+        if t.over_cap() {
+            w.lose("table cells past the cell limit (the last rows are left out)");
+        }
         let mut t = t.clone();
         t.normalize();
+        // Narrower rows and columns would read back as one grid line.
+        let min = crate::table::SNAP;
+        if t.rows.iter().map(|r| r.height).chain(t.cols.iter().copied()).any(|v| v.is_nan() || v < min) {
+            w.lose("table rows and columns under half a point (written half a point wide)");
+            t.rows.iter_mut().for_each(|r| r.height = r.height.max(min));
+            t.cols.iter_mut().for_each(|c| *c = c.max(min));
+        }
         let (shapes, heights) = crate::table::to_shapes(&t, &flat);
         let spid = self.spid(w);
         let mut flags = 0x201;
@@ -464,23 +498,26 @@ impl<'p> Drawing<'p> {
             _ => {}
         }
         let is_master = self.page.owner == PageKind::Master;
-        let ph = sh.ph.as_ref().filter(|_| self.page.owner != PageKind::Notes);
+        // A notes page's own placeholders are written by `notes_page`; its header and footer row stays.
+        let ph = sh
+            .ph
+            .as_ref()
+            .filter(|p| self.page.owner != PageKind::Notes || matches!(p.kind, PhType::Date | PhType::Footer | PhType::SlideNum | PhType::Header));
         let shape_type = if picture.is_some() {
             PICTURE_FRAME
-        } else if sh.text_box && ph.is_none() {
-            if matches!(&sh.geom, Geom::Preset { name, .. } if name != "rect" && preset_type(name).is_none()) {
-                w.lose("shapes with no PowerPoint 97 form (written as rectangles)");
-            }
+        } else if sh.text_box && ph.is_none() && matches!(&sh.geom, Geom::Preset { name, .. } if name == "rect") {
             TEXT_BOX
         } else {
+            // A text box in another shape keeps that shape.
+            let plain = if sh.text_box && ph.is_none() { TEXT_BOX } else { RECT };
             match &sh.geom {
                 Geom::Preset { name, .. } => preset_type(name).unwrap_or_else(|| {
-                    w.lose("shapes with no PowerPoint 97 form (written as rectangles)");
-                    RECT
+                    w.lose(&format!("shapes with no PowerPoint 97 form (written as rectangles): {name}"));
+                    plain
                 }),
                 Geom::Custom { .. } => {
                     w.lose("freeform shapes (written as their bounding box)");
-                    RECT
+                    plain
                 }
             }
         };
@@ -592,20 +629,20 @@ impl<'p> Drawing<'p> {
             });
             let inherited = |level: u8| {
                 let mut out = LevelStyle::default();
-                let add = |out: &mut LevelStyle, l: Option<&LevelStyle>| {
+                let add = |out: &mut LevelStyle, l: Option<LevelStyle>| {
                     if let Some(l) = l {
                         out.para.inherit(&l.para);
                         out.run.inherit(&l.run);
                     }
                 };
                 for s in [lp, mp].into_iter().flatten() {
-                    add(&mut out, s.text.as_ref().and_then(|t| t.list_style.level(level)));
+                    add(&mut out, s.text.as_ref().and_then(|t| text::level_style(&t.list_style, level)));
                 }
                 if let Some(r) = &font_ref {
                     out.run.inherit(r);
                 }
-                add(&mut out, group.level(level));
-                add(&mut out, p.default_text_style.level(level));
+                add(&mut out, text::level_style(group, level));
+                add(&mut out, text::level_style(&p.default_text_style, level));
                 out.run.inherit(&RunProps {
                     size: Some(18.0),
                     font: Some("+mn-lt".into()),
@@ -627,7 +664,15 @@ impl<'p> Drawing<'p> {
             if outline {
                 // The index is set by `take_outline`, once the slide's blocks are in order.
                 let title = matches!(text_type, ty::TITLE | ty::CENTER_TITLE);
-                self.outline.push(Outline { title, text_type, at: self.shapes.len(), block: block.concat(), style9 });
+                let mut inline = kids.clone();
+                let mut c = client.clone();
+                c.extend(style9.clone().map(|s| ppt9_tag(&[atom(rt::STYLE_TEXT_PROP9, 0, &s)])));
+                if !c.is_empty() {
+                    inline.push(container(rt::CLIENT_DATA, 0, &c));
+                }
+                inline.push(container(rt::CLIENT_TEXTBOX, 0, &block));
+                let inline = container(rt::SP_CONTAINER, 0, &inline);
+                self.outline.push(Outline { title, text_type, at: self.shapes.len(), block: block.concat(), style9, inline });
                 textbox = Some(container(rt::CLIENT_TEXTBOX, 0, &[atom(rt::OUTLINE_TEXT_REF, 0, &0u32.to_le_bytes())]));
             } else {
                 client.extend(style9.map(|s| ppt9_tag(&[atom(rt::STYLE_TEXT_PROP9, 0, &s)])));
@@ -669,6 +714,10 @@ impl<'p> Drawing<'p> {
             Some(Fill::Background) => vec![Prop::new(prop::FILL_TYPE, 9), on],
             Some(Fill::Picture(pf)) => match w.pictures.index(w.p, pf.media) {
                 Ok(i) => {
+                    // A fill's picture has no crop in the format (a picture frame's has).
+                    if pf.crop.iter().any(|c| c.abs() > 1e-9) {
+                        w.lose("crops of picture fills");
+                    }
                     let tiled = matches!(pf.mode, PictureMode::Tile { .. });
                     vec![Prop::new(prop::FILL_TYPE, if tiled { 2 } else { 3 }), Prop::new(0x4000 | prop::FILL_BLIP, i), on]
                 }
@@ -683,15 +732,24 @@ impl<'p> Drawing<'p> {
                 // Two colours run from the back colour to the fill colour (focus 0); three with
                 // matching ends put the back colour at the middle stop's place; more go in the
                 // shade colours, from the fill colour (0) to the back colour (1).
+                let ends = |a: &craft_pptx::style::GradientStop, b: &craft_pptx::style::GradientStop| a.pos <= 0.0 && b.pos >= 1.0;
                 let (fg, bg, focus, shades) = match stops.as_slice() {
-                    [a, m, b] if a.color == b.color => (&a.color, &m.color, -((m.pos.clamp(0.0, 1.0) * 100.0).round() as i32), None),
-                    [_, _] => (&last.color, &first.color, 0, None),
+                    [a, m, b] if a.color == b.color && ends(a, b) => (&a.color, &m.color, (m.pos.clamp(0.0, 1.0) * 100.0).round() as i32, None),
+                    [a, b] if ends(a, b) => (&last.color, &first.color, 0, None),
                     _ => (&last.color, &first.color, 0, Some(&stops)),
                 };
+                // Stops between the ends take the opacity between theirs; their own is lost.
+                let (a0, a1) = (first.color.alpha(), last.color.alpha());
+                if shades.is_some() && stops.iter().any(|s| (s.color.alpha() - (a0 + (a1 - a0) * s.pos.clamp(0.0, 1.0))).abs() > 0.01) {
+                    w.lose("gradient stop opacity between the end stops'");
+                }
                 let mut v = vec![];
                 if let Some(stops) = shades {
                     let mut b = [stops.len() as u16, stops.len() as u16, 8].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
-                    for s in stops.iter().rev() {
+                    // Back to front by place, stops at one place kept in their order.
+                    let mut groups: Vec<&[craft_pptx::style::GradientStop]> = stops.chunk_by(|a, b| a.pos == b.pos).collect();
+                    groups.reverse();
+                    for s in groups.into_iter().flatten() {
                         b.extend_from_slice(&le32(&[
                             colorref(s.color.resolve(scheme, None)),
                             ((1.0 - s.pos.clamp(0.0, 1.0)) * 65536.0).round() as u32,
@@ -832,7 +890,8 @@ fn flips(x: &Xfrm) -> u32 {
 /// A box as the file stores it: a shape turned by 45 to 135 or 225 to 315 degrees keeps the box
 /// of its turned outline.
 fn stored_box(x: &Xfrm) -> [f64; 4] {
-    let rot = x.rot.rem_euclid(360.0);
+    // From the angle as stored, as a reader decides the swap.
+    let rot = stored_rotation(x).map_or(0.0, |r| f64::from(r) / 65536.0).rem_euclid(360.0);
     let (mut w, mut h) = (x.w, x.h);
     if (45.0..135.0).contains(&rot) || (225.0..315.0).contains(&rot) {
         std::mem::swap(&mut w, &mut h);
@@ -1017,9 +1076,14 @@ fn actions(w: &mut Writer, sh: &Shape) -> Vec<Vec<u8>> {
 }
 
 fn rotation_prop(props: &mut Vec<Prop>, x: &Xfrm) {
-    if x.rot.abs() > f64::EPSILON {
-        props.push(Prop::new(prop::ROTATION, ((x.rot * 65536.0).round() as i64 as i32) as u32));
+    if let Some(r) = stored_rotation(x) {
+        props.push(Prop::new(prop::ROTATION, r as u32));
     }
+}
+
+/// The rotation property's 16.16 value, when the shape is turned.
+fn stored_rotation(x: &Xfrm) -> Option<i32> {
+    (x.rot.abs() > f64::EPSILON).then(|| (x.rot * 65536.0).round() as i64 as i32)
 }
 
 /// `f` with the style matrix colour (`phClr`) replaced by `ph`.

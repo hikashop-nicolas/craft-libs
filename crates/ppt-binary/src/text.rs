@@ -247,13 +247,12 @@ pub struct Pf9 {
 }
 
 /// The entries of a `StyleTextProp9Atom` ([MS-PPT] §2.9.33): each a `TextPFException9`, a
-/// `TextCFException9` and a `TextSIException`, indexed by the runs' `pp9rt`. Reading stops at an
-/// entry with a field this reader can't size, keeping the entries before it.
+/// `TextCFException9` and a `TextSIException`, one for each sequence of runs sharing a `pp9rt`.
+/// Reading stops at an entry with a field this reader can't size, keeping the entries before it.
 pub fn read_style9(b: &[u8]) -> Vec<Pf9> {
     let mut c = Cursor::new(b);
     let mut out = vec![];
-    // pp9rt has four bits, so sixteen entries are all a run can name.
-    while out.len() < 16 && c.remaining() > 0 {
+    while c.remaining() > 0 {
         let Some(pf9) = read_pf9(&mut c) else { break };
         out.push(pf9);
         // TextCFException9: the extension fields of a character mask.

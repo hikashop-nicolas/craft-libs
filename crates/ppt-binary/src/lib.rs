@@ -25,13 +25,16 @@ struct ReadmeExamples;
 mod anim10;
 mod anim97;
 mod blip;
+mod comment;
 mod convert;
 mod doc;
 mod draw;
 mod geom;
 mod link;
 mod ppt95;
+mod props;
 mod record;
+mod show;
 mod table;
 mod text;
 mod transition;
@@ -87,7 +90,8 @@ pub fn import_checked(bytes: &[u8], defaults: &dyn Defaults) -> Result<(Presenta
     // PowerPoint 95 writes one tree of 16-byte-header records; anything else takes the
     // PowerPoint 97 path, which refuses older formats as too old.
     if let Some(document) = ppt95::document(&stream) {
-        let p = ppt95::convert(&document, defaults);
+        let mut p = ppt95::convert(&document, defaults);
+        p.props = props::read(&file);
         let lost = ppt95::lost(&document);
         return Ok((p, lost));
     }
@@ -95,7 +99,9 @@ pub fn import_checked(bytes: &[u8], defaults: &dyn Defaults) -> Result<(Presenta
     // A damaged or missing picture stream costs the pictures, not the presentation.
     let pictures = file.read_path_capped("Pictures", cap).unwrap_or_default();
     let d = doc::read(&current_user, &stream)?;
-    Ok((convert::convert(&d, &pictures, defaults), d.lost.clone()))
+    let mut p = convert::convert(&d, &pictures, defaults);
+    p.props = props::read(&file);
+    Ok((p, d.lost.clone()))
 }
 
 #[cfg(test)]
