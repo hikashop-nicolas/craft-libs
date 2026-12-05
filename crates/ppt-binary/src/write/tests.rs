@@ -1530,8 +1530,7 @@ fn animations_of_paragraphs_edited_away_are_named() {
 
 #[test]
 fn every_animation_effect_is_writable_and_unknown_ones_are_not() {
-    let unwritable: Vec<&str> =
-        craft_pptx::anim::ANIMATIONS.iter().map(|a| a.0).filter(|e| !crate::writable_animation(e)).collect();
+    let unwritable: Vec<&str> = craft_pptx::anim::ANIMATIONS.iter().map(|a| a.0).filter(|e| !crate::writable_animation(e)).collect();
     assert_eq!(unwritable, Vec::<&str>::new());
     assert!(!crate::writable_animation("no-such-effect"));
 }
