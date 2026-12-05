@@ -99,8 +99,8 @@ struct Ctx<'a> {
     notes_styles: Option<std::rc::Rc<StyleSheet>>,
     /// The current slide's PowerPoint 97 animations, with their order.
     anims: Vec<(i16, craft_pptx::Animation, u8)>,
-    /// Master placeholders' PowerPoint 97 build types, by master and placeholder kind.
-    master_builds: HashMap<(u32, u8), u8>,
+    /// Master placeholders' PowerPoint 97 build types (`None`: not built), by master and kind.
+    master_builds: HashMap<(u32, u8), Option<u8>>,
     /// The current slide's shapes by their id in the file.
     spids: HashMap<u32, ShapeId>,
     /// File shape ids the current slide's PowerPoint 2002 timeline animates.
@@ -459,8 +459,8 @@ impl<'a> Ctx<'a> {
         }
         for s in shapes {
             self.master_props.insert((master, s.spid), s.props.clone());
-            if let (Some(ph), Some(b)) = (s.placeholder, s.anim.and_then(crate::anim97::build_type)) {
-                self.master_builds.insert((master, ph.kind), b);
+            if let Some(ph) = s.placeholder {
+                self.master_builds.insert((master, ph.kind), s.anim.and_then(crate::anim97::build_type));
             }
             self.remember_master_props(master, &s.children, depth + 1);
         }
@@ -677,7 +677,8 @@ impl<'a> Ctx<'a> {
             0x0E | 0x10 | 0x12 => &[0x02, 0x04],
             _ => return None,
         };
-        Some(scope.masters.iter().flatten().find_map(|&m| kinds.iter().find_map(|&k| self.master_builds.get(&(m, k)).copied())))
+        // The nearest master holding such a placeholder decides, built or not.
+        Some(scope.masters.iter().flatten().find_map(|&m| kinds.iter().find_map(|&k| self.master_builds.get(&(m, k)).copied())).flatten())
     }
 
     fn shape(&mut self, raw: &RawShape<'a>, scope: &Scope, depth: usize, map: Map) -> Option<Shape> {
