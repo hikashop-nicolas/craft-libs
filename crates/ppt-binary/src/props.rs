@@ -74,6 +74,7 @@ impl<'a> Set<'a> {
         self.value(CODEPAGE)
             .filter(|v| matches!(u32_at(v, 0), Some(VT_I2 | VT_I4)))
             .and_then(|v| Some(u16::from_le_bytes(v.get(4..6)?.try_into().ok()?)))
+            .filter(|cp| *cp != 0)
             .unwrap_or(1252)
     }
 
@@ -130,12 +131,20 @@ fn text(v: &[u8], codepage: u16) -> Option<String> {
     }
     let bytes = bytes.split(|b| *b == 0).next().unwrap_or_default();
     if codepage == 65001 {
-        Some(String::from_utf8_lossy(bytes).into_owned())
-    } else if craft_codepage::SINGLE_BYTE_CODE_PAGES.contains(&codepage) {
-        Some(bytes.iter().map(|b| craft_codepage::windows_byte(codepage, *b)).collect())
-    } else {
-        None
+        return Some(String::from_utf8_lossy(bytes).into_owned());
     }
+    // DOS code pages keep their control characters below 0x80, not the OEM display glyphs.
+    let dos = craft_codepage::dos_upper(codepage);
+    Some(
+        bytes
+            .iter()
+            .map(|&b| match dos {
+                Some(t) if b >= 0x80 => t[usize::from(b - 0x80)],
+                Some(_) => char::from(b),
+                None => craft_codepage::code_page_byte(codepage, b),
+            })
+            .collect(),
+    )
 }
 
 /// A `VT_FILETIME` value as `YYYY-MM-DDTHH:MM:SSZ`; none for zero or a time chrono can't hold.
@@ -369,4 +378,28 @@ pub(crate) fn doc_summary_for_tests(b: &[u8]) -> (Vec<(String, String)>, Option<
     let offset = |id| user.and_then(|s| s.table.iter().find(|(i, _)| *i == id)).map(|(_, o)| *o);
     let guid_first = matches!((offset(GUID), offset(HLINKS)), (Some(g), Some(h)) if g < h);
     (links, int(SLIDE_COUNT), int(HIDDEN_COUNT), guid_first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A title in code page `cp` as stored, read back through the summary set.
+    fn title(cp: u16, bytes: &[u8]) -> String {
+        let mut v = VT_LPSTR.to_le_bytes().to_vec();
+        v.extend_from_slice(&(bytes.len() as u32 + 1).to_le_bytes());
+        v.extend_from_slice(bytes);
+        v.push(0);
+        pad4(&mut v);
+        let b = stream(&[(SUMMARY, set(&[(CODEPAGE, int(VT_I2, i32::from(cp))), (TITLE, v)]))]);
+        sets(&b).into_iter().find(|(f, _)| *f == SUMMARY).unwrap().1.text(TITLE)
+    }
+
+    /// A missing code page is Windows-1252, and DOS code pages decode their upper half.
+    #[test]
+    fn eight_bit_titles_follow_the_set_code_page() {
+        assert_eq!(title(0, b"Caf\xe9 \x80"), "Caf\u{e9} \u{20ac}");
+        assert_eq!(title(437, b"Caf\x82"), "Caf\u{e9}");
+        assert_eq!(title(65001, "\u{4f5c}".as_bytes()), "\u{4f5c}");
+    }
 }
