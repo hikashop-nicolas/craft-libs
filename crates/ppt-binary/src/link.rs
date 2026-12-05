@@ -139,6 +139,8 @@ impl Targets {
 #[derive(Default)]
 pub(crate) struct Links {
     list: Vec<Vec<u8>>,
+    /// Each link's target and location, for the document's `_PID_HLINKS` list.
+    pub targets: Vec<(String, String)>,
     pub slides: HashMap<SlideId, (u32, u32)>,
 }
 
@@ -150,6 +152,7 @@ impl Links {
         kids.extend(target.map(|t| text(TARGET, t)));
         kids.extend(location.map(|l| text(LOCATION, l)));
         self.list.push(crate::write::container(EX_HYPERLINK, 0, &kids));
+        self.targets.push((target.unwrap_or_default().to_owned(), location.unwrap_or_default().to_owned()));
         id
     }
 

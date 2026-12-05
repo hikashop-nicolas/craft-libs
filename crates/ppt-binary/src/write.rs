@@ -226,6 +226,12 @@ impl Writer<'_> {
         if !pictures.is_empty() {
             streams.push(("Pictures", &pictures));
         }
+        let summary = crate::props::summary(self.p);
+        // The document's identifier: a digest of its records, so the same deck gets the same one.
+        let id = <md4::Md4 as md4::Digest>::digest(&stream).into();
+        let doc_summary = crate::props::doc_summary(self.p, &self.links.targets, id);
+        streams.push((crate::props::SUMMARY_STREAM, &summary));
+        streams.push((crate::props::DOC_SUMMARY_STREAM, &doc_summary));
         let file = craft_cfb::write_streams(craft_cfb::Version::V3, &streams).map_err(|e| WriteError::Cfb(e.to_string()))?;
         // A compound file with 512-byte sectors holds at most 2 GB.
         if file.len() > 1 << 31 {

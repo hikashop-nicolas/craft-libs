@@ -9,6 +9,7 @@ on `craft-cfb` for the compound file.
 | [MS-PPT] PowerPoint (.ppt) Binary File Format (Microsoft Open Specifications) | the Current User stream, the edit chain and persist directories, documents, masters, slides, notes, text and its styles, headers and footers |
 | [MS-ODRAW] Office Drawing Binary File Formats | shapes, their property tables and geometry, the BLIP store and its pictures |
 | [MS-CFB] Compound File Binary File Format | through `craft-cfb` |
+| [MS-OLEPS] and [MS-OSHARED] property sets | the document properties and the document's hyperlink list |
 
 ```rust
 // Not a compound file: an error, never a panic.
@@ -29,6 +30,8 @@ assert!(craft_ppt_binary::import(b"not a .ppt", &craft_pptx::Plain).is_err());
   effects with their timing, triggers and paragraph builds, read as a `.pptx` slide's timing is),
   else the PowerPoint 97 builds (each effect as the nearest entrance effect, in build order, on a
   click or after the previous one, by paragraph, word or letter, with dimming or hiding afterwards).
+  The document properties (title, subject, author, keywords, comments, category, company, last
+  author, revision, creation and save times) are read from the summary information streams.
 - `export(&presentation)` writes a `.ppt` file, and `export_report` also names what the file
   couldn't keep (once each): transitions with no PowerPoint 97 effect, transition sounds and
   lengths other than the three speeds', animations, turned or flipped tables (written upright),
@@ -43,7 +46,8 @@ assert!(craft_ppt_binary::import(b"not a .ppt", &craft_pptx::Plain).is_err());
   tables (cells and borders as a table group), placeholders, links and click actions on shapes and
   text, their layout's background and colour map, and text with its formatting and numbering
   written out; the document's header and footer settings, notes pages, hidden slides and
-  transitions. A deck of more than 4,094 slides, masters and notes pages together, or a file past
+  transitions; and the document properties, slide counts and hyperlink list in the summary
+  information streams, where other readers resolve slide links. A deck of more than 4,094 slides, masters and notes pages together, or a file past
   2 GB, is refused (`WriteError::TooLarge`). `writable_transition(kind, option)` and
   `writable_preset(name)` tell an app beforehand whether a transition or a preset shape will be
   kept.

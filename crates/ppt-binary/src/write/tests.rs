@@ -560,3 +560,52 @@ fn cell_rectangles_on_top_of_each_other_stay_a_group() {
     let t = crate::table::from_shapes(&[under, right[0].clone(), tall, right[1].clone()], None).expect("a table");
     assert!(t.n_rows() == 2 && t.rows[1].cells[0].v_merge, "{:?}", t.rows);
 }
+
+#[test]
+fn document_properties_read_back() {
+    let mut p = deck();
+    p.props = craft_pptx::Properties {
+        title: "Quarterly Review".into(),
+        subject: "Sales".into(),
+        author: "Zoë Writer".into(),
+        keywords: "a, b".into(),
+        comments: "Draft".into(),
+        category: "Report".into(),
+        company: "Example Ltd".into(),
+        created: "2024-05-06T07:08:09Z".into(),
+        modified: "2024-06-07T08:09:10Z".into(),
+        last_modified_by: "Editor".into(),
+        revision: 3,
+    };
+    assert_eq!(read(&crate::export(&p).unwrap()).props, p.props);
+    // Text outside code page 1252 still reads back.
+    p.props.title = "Отчёт 报告".into();
+    assert_eq!(read(&crate::export(&p).unwrap()).props.title, p.props.title);
+}
+
+#[test]
+fn the_document_lists_its_links_in_order_with_its_slide_counts() {
+    let mut p = deck();
+    let second = p.slides[1].id;
+    Arc::make_mut(&mut p.slides[1]).hidden = true;
+    let s = Arc::make_mut(&mut p.slides[0]);
+    for (i, action) in
+        [Action::Url { url: "https://example.com/".into() }, Action::Slide { slide: second }, Action::NextSlide].into_iter().enumerate()
+    {
+        let mut sh = shape(1030 + i as u32, [20.0 * i as f64, 20.0, 10.0, 10.0]);
+        sh.click = Some(link(action));
+        s.shapes.push(sh);
+    }
+    let bytes = crate::export(&p).unwrap();
+    let file = craft_cfb::CompoundFile::open(&bytes).unwrap();
+    let (links, slides, hidden, guid_first) =
+        crate::props::doc_summary_for_tests(&file.read_path_capped(crate::props::DOC_SUMMARY_STREAM, 1 << 20).unwrap());
+    // One entry per hyperlink the document holds, URL first as written; jumps have none.
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0].0, "https://example.com/");
+    assert!(links[1].0.is_empty() && links[1].1.contains(",2,"), "{links:?}");
+    assert_eq!(slides, Some(p.slides.len() as u32));
+    assert_eq!(hidden, Some(1));
+    // LibreOffice drops the list's last link unless a document identifier comes before it.
+    assert!(guid_first);
+}
