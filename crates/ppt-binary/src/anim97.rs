@@ -10,7 +10,9 @@ const AUTOMATIC: u16 = 0x4;
 /// `animBuildType`: no build, and following the master's placeholder.
 const NO_BUILD: u8 = 0x00;
 const ONE_BUILD: u8 = 0x01;
-const FOLLOW_MASTER: u8 = 0xFE;
+pub(crate) const FOLLOW_MASTER: u8 = 0xFE;
+/// Paragraph builds by level: 0x02 builds first-level paragraphs, up to 0x06 for the fifth.
+const BY_LEVEL: std::ops::RangeInclusive<u8> = 0x02..=0x06;
 
 /// Longest delay kept (a day).
 const MAX_DELAY_MS: i32 = 86_400_000;
@@ -61,13 +63,25 @@ fn effect(ty: u8, dir: u8) -> (&'static str, &'static str) {
     }
 }
 
-/// The animation an atom's body gives shape `shape`, with its place in the slide's order;
-/// `None` when the shape isn't built.
-pub(crate) fn read(data: &[u8], shape: ShapeId, scheme: &crate::convert::Scheme) -> Option<(i16, Animation)> {
+/// An atom body's build type (`animBuildType`).
+pub(crate) fn build_type(data: &[u8]) -> Option<u8> {
+    data.get(20).copied()
+}
+
+/// The animation an atom's body gives shape `shape`, with its place in the slide's order and the
+/// paragraph levels built one by one; `None` when the shape isn't built. `master` is the build
+/// type of the master placeholder a placeholder follows (`None` for other shapes).
+pub(crate) fn read(data: &[u8], shape: ShapeId, scheme: &crate::convert::Scheme, master: Option<Option<u8>>) -> Option<(i16, Animation, u8)> {
     let flags = u16::from_le_bytes([*data.get(4)?, *data.get(5)?]);
     let delay = i32::from_le_bytes(data.get(12..16)?.try_into().ok()?);
     let order = i16::from_le_bytes([*data.get(16)?, *data.get(17)?]);
-    let (build, ty, dir, after, sub) = (*data.get(20)?, *data.get(21)?, *data.get(22)?, *data.get(23)?, *data.get(24)?);
+    let (mut build, ty, dir, after, sub) = (*data.get(20)?, *data.get(21)?, *data.get(22)?, *data.get(23)?, *data.get(24)?);
+    // A placeholder following its master builds as the master's does: not at all when that has none.
+    if build == FOLLOW_MASTER
+        && let Some(m) = master
+    {
+        build = m.filter(|b| *b != FOLLOW_MASTER).unwrap_or(NO_BUILD);
+    }
     if build == NO_BUILD || build > 0x0A && build != FOLLOW_MASTER {
         return None;
     }
@@ -104,5 +118,28 @@ pub(crate) fn read(data: &[u8], shape: ShapeId, scheme: &crate::convert::Scheme)
         },
         ..Default::default()
     };
-    Some((order, anim))
+    let depth = if BY_LEVEL.contains(&build) && text_build == TextBuild::ByParagraph { build - 1 } else { 1 };
+    Some((order, anim, depth))
+}
+
+/// A by-paragraph build over `depth` levels (more than one) as one animation per paragraph:
+/// each filled paragraph above that depth on its own step, deeper ones with the paragraph
+/// before. `None` when that is what a plain by-paragraph build does anyway.
+pub(crate) fn split_levels(a: &Animation, depth: u8, text: &craft_pptx::text::TextBody) -> Option<Vec<Animation>> {
+    use craft_pptx::anim::build_filled;
+    let filled: Vec<(usize, u8)> = text.paragraphs.iter().enumerate().filter(|(_, p)| build_filled(p)).map(|(i, p)| (i, p.level)).collect();
+    let top = filled.iter().map(|(_, l)| *l).min()?;
+    if depth <= 1 || !filled.iter().any(|(_, l)| *l > top && *l < depth) || text.paragraphs.len() > craft_pptx::anim::MAX_BUILD_PARAGRAPHS {
+        return None;
+    }
+    let mut out: Vec<Animation> = vec![];
+    for (i, level) in filled {
+        let own = level < depth || out.is_empty();
+        let mut step = Animation { paragraph: Some(i as u32), text_build: TextBuild::AsOne, ..a.clone() };
+        if !own {
+            (step.start, step.delay_ms) = (AnimStart::WithPrevious, 0);
+        }
+        out.push(step);
+    }
+    Some(out)
 }

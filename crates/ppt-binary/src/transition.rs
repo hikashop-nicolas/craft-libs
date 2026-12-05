@@ -58,22 +58,32 @@ fn from_effect(ty: u8, dir: u8) -> Option<(&'static str, &'static str)> {
 
 /// The effect type and direction for a kind and option, `None` when PowerPoint 97 has no such effect.
 fn to_effect(kind: &str, option: &str) -> Option<(u8, u8)> {
+    // No option: the direction the .pptx writer gives the kind.
+    let option = match (kind, option) {
+        ("push", "") => "u",
+        ("wipe", "") => "r",
+        ("split", "") => "horzOut",
+        ("cover" | "uncover", "") => "l",
+        ("randomBar", "") => "vert",
+        ("blinds" | "checker" | "comb", "") => "horz",
+        _ => option,
+    };
     let at = |names: &[&str]| names.iter().position(|n| *n == option).map(|i| i as u8);
     Some(match (kind, option) {
         ("none", _) | ("cut", "") => (0, 0),
         ("cut", "throughBlack") => (0, 1),
         ("random", "") => (1, 0),
         ("blinds", "horz") => (2, 1),
-        ("blinds", "vert" | "") => (2, 0),
+        ("blinds", "vert") => (2, 0),
         ("checker", "vert") => (3, 1),
-        ("checker", "horz" | "") => (3, 0),
+        ("checker", "horz") => (3, 0),
         ("cover", _) => (4, at(&EIGHT)?),
         ("dissolve", "") => (5, 0),
         ("fade", "throughBlack") => (6, 0),
         ("fade", "smoothly" | "") => (23, 0),
         ("uncover", _) => (7, at(&EIGHT)?),
         ("randomBar", "vert") => (8, 1),
-        ("randomBar", "horz" | "") => (8, 0),
+        ("randomBar", "horz") => (8, 0),
         ("wipe", _) => match at(&FOUR) {
             Some(d) => (10, d),
             None => (9, at(&EIGHT)?),
@@ -86,7 +96,7 @@ fn to_effect(kind: &str, option: &str) -> Option<(u8, u8)> {
         ("clock", "wedge") => (19, 0),
         ("push", _) => (20, at(&FOUR)?),
         ("comb", "vert") => (21, 1),
-        ("comb", "horz" | "") => (21, 0),
+        ("comb", "horz") => (21, 0),
         ("zoom", "rotate") => (22, 0),
         // One spoke: the clock hand sweeping round.
         ("clock", "clockwise") => (26, 1),
@@ -125,7 +135,7 @@ pub(crate) fn read(data: &[u8]) -> Option<Transition> {
 pub(crate) fn write(t: Option<&Transition>, hidden: bool) -> Written {
     let mut b = vec![0u8; 16];
     let mut flags = if hidden { HIDDEN } else { 0 };
-    let (mut dropped, mut sound_dropped, mut rounded) = (false, false, false);
+    let (mut dropped, mut sound_dropped, mut rounded, mut shortened) = (false, false, false, false);
     match t {
         None => flags |= MANUAL_ADVANCE,
         Some(t) => {
@@ -140,6 +150,7 @@ pub(crate) fn write(t: Option<&Transition>, hidden: bool) -> Written {
             }
             if let Some(ms) = t.advance_after_ms {
                 flags |= AUTO_ADVANCE;
+                shortened = ms > MAX_SLIDE_TIME;
                 b[0..4].copy_from_slice(&ms.min(MAX_SLIDE_TIME).to_le_bytes());
             }
             if t.stop_sound {
@@ -159,14 +170,15 @@ pub(crate) fn write(t: Option<&Transition>, hidden: bool) -> Written {
         }
     }
     b[10..12].copy_from_slice(&flags.to_le_bytes());
-    Written { info: b, dropped, sound: sound_dropped, rounded }
+    Written { info: b, dropped, sound: sound_dropped, rounded, shortened }
 }
 
 /// A slide show info atom's body, and what of the transition it could not hold: the effect, the
-/// sound, the exact length.
+/// sound, the exact length, a wait past a day.
 pub(crate) struct Written {
     pub info: Vec<u8>,
     pub dropped: bool,
     pub sound: bool,
     pub rounded: bool,
+    pub shortened: bool,
 }

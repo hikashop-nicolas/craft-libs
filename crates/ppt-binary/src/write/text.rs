@@ -3,7 +3,7 @@
 //! `StyleTextPropAtom` and its field atoms).
 
 use craft_drawingml::theme::{FontScheme, FontSet};
-use craft_pptx::text::{Align, Bullet, LevelStyle, ListStyle, ParaProps, RunKind, Spacing};
+use craft_pptx::text::{Align, Bullet, LevelStyle, ListStyle, ParaProps, Paragraph, RunKind, Spacing};
 use craft_pptx::{ColorScheme, Fill, RunProps, TextBody};
 
 use super::{FontMap, MU, atom, container, le32};
@@ -31,7 +31,16 @@ pub(crate) struct Fonts {
 impl Fonts {
     /// The index of `name`, added on first use. Past [`MAX_FONTS`] the default font stands in.
     pub fn index(&mut self, name: &str) -> u16 {
-        let name: String = name.chars().filter(|c| *c != '\0').take(31).collect();
+        // At most 31 UTF-16 units, whole characters only.
+        let mut units = 0;
+        let name: String = name
+            .chars()
+            .filter(|c| *c != '\0')
+            .take_while(|c| {
+                units += c.len_utf16();
+                units <= 31
+            })
+            .collect();
         if name.is_empty() {
             return 0;
         }
@@ -88,9 +97,6 @@ pub(crate) struct Block {
     pub style9: Option<Vec<u8>>,
 }
 
-/// Numbering formats one text can name (`pp9rt` has four bits).
-const MAX_NUMBERINGS: usize = 16;
-
 impl TextCtx<'_> {
     fn font(&mut self, f: &str) -> u16 {
         let set = |s: &'_ FontSet, script: &str| -> String {
@@ -137,6 +143,17 @@ pub(crate) fn pf_default() -> Vec<u8> {
     b
 }
 
+/// Level `level` of `style` over the style's default level (`a:defPPr`), when either is set.
+pub(crate) fn level_style(style: &ListStyle, level: u8) -> Option<LevelStyle> {
+    let mut l = style.level(level).cloned();
+    if let Some(d) = style.default_level.as_deref() {
+        let l = l.get_or_insert_with(Default::default);
+        l.para.inherit(&d.para);
+        l.run.inherit(&d.run);
+    }
+    l
+}
+
 /// A `TextMasterStyleAtom` of text type `instance` from five levels of `style`, each completed
 /// from `base`'s.
 pub(crate) fn master_style(instance: u16, style: &ListStyle, base: Option<&ListStyle>, cx: &mut TextCtx) -> Vec<u8> {
@@ -145,8 +162,8 @@ pub(crate) fn master_style(instance: u16, style: &ListStyle, base: Option<&ListS
         if u32::from(instance) >= ty::CENTER_BODY {
             b.extend_from_slice(&u16::from(level).to_le_bytes());
         }
-        let mut l = style.level(level).cloned().unwrap_or_default();
-        if let Some(d) = base.and_then(|b| b.level(level)) {
+        let mut l = level_style(style, level).unwrap_or_default();
+        if let Some(d) = base.and_then(|b| level_style(b, level)) {
             l.para.inherit(&d.para);
             l.run.inherit(&d.run);
         }
@@ -183,23 +200,26 @@ pub(crate) fn pf(p: &ParaProps, cx: &mut TextCtx) -> Vec<u8> {
         }
         None => {}
     }
-    let font = p.bullet_font.as_deref().map(|f| cx.font(f));
-    if font.is_some() {
-        mask |= 1 << 1;
-        flags |= 1 << 1;
-    }
-    let color = p.bullet_color.as_ref().map(|c| rgb_index(c.resolve(cx.scheme, None)));
-    if color.is_some() {
-        mask |= 1 << 2;
-        flags |= 1 << 2;
-    }
+    // A bullet following the text sets the mask bit with its flag clear.
+    let follow = |f: Option<bool>| f == Some(true);
+    let font = p.bullet_font.as_deref().filter(|_| !follow(p.bullet_font_follow_text)).map(|f| cx.font(f));
+    let color = p.bullet_color.as_ref().filter(|_| !follow(p.bullet_color_follow_text)).map(|c| rgb_index(c.resolve(cx.scheme, None)));
     let size = p
         .bullet_size
         .map(|f| (f * 100.0).round().clamp(25.0, 400.0) as i16)
-        .or_else(|| p.bullet_size_points.map(|pt| -(pt.round().clamp(1.0, 4000.0) as i16)));
-    if size.is_some() {
-        mask |= 1 << 3;
-        flags |= 1 << 3;
+        .or_else(|| p.bullet_size_points.map(|pt| -(pt.round().clamp(1.0, 4000.0) as i16)))
+        .filter(|_| !follow(p.bullet_size_follow_text));
+    for (bit, given, follows) in [
+        (1, font.is_some(), p.bullet_font_follow_text),
+        (2, color.is_some(), p.bullet_color_follow_text),
+        (3, size.is_some(), p.bullet_size_follow_text),
+    ] {
+        if given {
+            mask |= 1 << bit;
+            flags |= 1 << bit;
+        } else if follow(follows) {
+            mask |= 1 << bit;
+        }
     }
     if mask & 0xF != 0 {
         body.extend_from_slice(&flags.to_le_bytes());
@@ -354,8 +374,6 @@ fn rgb_index(c: craft_pptx::Rgba) -> [u8; 4] {
 /// formatting is written out whole, so the text looks the same whatever the master says.
 pub(crate) fn text_block(text: &TextBody, text_type: u32, inherited: &dyn Fn(u8) -> LevelStyle, cx: &mut TextCtx) -> Block {
     let mut chars: Vec<u16> = Vec::new();
-    // Numbering formats (scheme, first number), each paragraph's runs naming theirs.
-    let mut numberings: Vec<(u16, i16)> = Vec::new();
     let mut para_runs: Vec<(u32, u16, Vec<u8>)> = Vec::new();
     let mut char_runs: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut fields: Vec<Vec<u8>> = Vec::new();
@@ -372,35 +390,38 @@ pub(crate) fn text_block(text: &TextBody, text_type: u32, inherited: &dyn Fn(u8)
     };
     let paragraphs = if text.paragraphs.is_empty() { vec![Default::default()] } else { text.paragraphs.clone() };
     let last = paragraphs.len() - 1;
-    for (pi, para) in paragraphs.iter().enumerate() {
+    let resolved = |para: &Paragraph| {
         let level = para.level.min(4);
-        let mut lvl = text.list_style.level(level).cloned().unwrap_or_default();
+        let mut lvl = level_style(&text.list_style, level).unwrap_or_default();
         let up = inherited(level);
         lvl.para.inherit(&up.para);
         lvl.run.inherit(&up.run);
         let mut pp = para.props.clone();
         pp.inherit(&lvl.para);
-        // A numbered paragraph's runs name its numbering format.
-        let pp9rt = match &pp.bullet {
-            Some(Bullet::AutoNum { scheme, start_at }) => {
-                let n = (auto_number_value(scheme), (*start_at).clamp(1, i16::MAX as u32) as i16);
-                match numberings.iter().position(|x| *x == n) {
-                    Some(k) => Some(k as u8),
-                    None if numberings.len() < MAX_NUMBERINGS => {
-                        numberings.push(n);
-                        Some((numberings.len() - 1) as u8)
-                    }
-                    None => {
-                        cx.lost.push("more than 16 numbering formats in one text (written as bullets)");
-                        None
-                    }
-                }
+        (level, lvl, pp)
+    };
+    let numbering = |pp: &ParaProps| match &pp.bullet {
+        Some(Bullet::AutoNum { scheme, start_at }) => Some((auto_number_value(scheme), (*start_at).clamp(1, i16::MAX as u32) as i16)),
+        _ => None,
+    };
+    // [MS-PPT] StyleTextProp9Atom: one entry for each run of paragraphs sharing a numbering (or
+    // none), in order, the runs naming entry k by k % 16.
+    let mut sequences: Vec<Option<(u16, i16)>> = Vec::new();
+    let numbered = paragraphs.iter().any(|para| numbering(&resolved(para).2).is_some());
+    for (pi, para) in paragraphs.iter().enumerate() {
+        let (level, lvl, pp) = resolved(para);
+        let pp9rt = numbered.then(|| {
+            let n = numbering(&pp);
+            if sequences.last() != Some(&n) {
+                sequences.push(n);
             }
-            _ => None,
-        };
+            ((sequences.len() - 1) % 16) as u8
+        });
         let start = chars.len();
+        // The run, then the paragraph's run defaults, then its level.
         let run_props = |rp: &RunProps| {
             let mut r = rp.clone();
+            r.inherit(&para.def_props);
             r.inherit(&lvl.run);
             r
         };
@@ -465,15 +486,20 @@ pub(crate) fn text_block(text: &TextBody, text_type: u32, inherited: &dyn Fn(u8)
         atom(rt::STYLE_TEXT_PROP, 0, &style),
     ];
     out.extend(fields);
-    // TextPFException9 (automatic numbering, its scheme and first number), then an empty
-    // TextCFException9 and TextSIException for each format.
-    let style9 = (!numberings.is_empty()).then(|| {
+    // TextPFException9 (automatic numbering, its scheme and first number, or nothing), then an
+    // empty TextCFException9 and TextSIException for each sequence.
+    let style9 = numbered.then(|| {
         let mut b = vec![];
-        for (scheme, start) in &numberings {
-            b.extend_from_slice(&((1u32 << 24) | (1 << 25)).to_le_bytes());
-            b.extend_from_slice(&1u16.to_le_bytes());
-            b.extend_from_slice(&scheme.to_le_bytes());
-            b.extend_from_slice(&start.to_le_bytes());
+        for n in &sequences {
+            match n {
+                Some((scheme, start)) => {
+                    b.extend_from_slice(&((1u32 << 24) | (1 << 25)).to_le_bytes());
+                    b.extend_from_slice(&1u16.to_le_bytes());
+                    b.extend_from_slice(&scheme.to_le_bytes());
+                    b.extend_from_slice(&start.to_le_bytes());
+                }
+                None => b.extend_from_slice(&[0; 4]),
+            }
             b.extend_from_slice(&[0; 8]);
         }
         b
