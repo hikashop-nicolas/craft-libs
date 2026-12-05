@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_pptx::{MediaId, Presentation};
+use craft_pptx::{MediaId, MediaItem, Presentation};
 
 use crate::doc::{cstring_units, rt};
 use crate::record::Rec;
@@ -71,20 +71,25 @@ impl<'a> Library<'a> {
     }
 }
 
-/// The sounds a written file holds, numbered from 1 in the order they are first used.
-#[derive(Default)]
+/// The sounds a written file holds, numbered from 1 in the order they are first used, from the
+/// presentation's media.
 pub(crate) struct Collection {
+    media: Vec<MediaItem>,
     sounds: Vec<(MediaId, Arc<Vec<u8>>, &'static str, String)>,
 }
 
 impl Collection {
+    pub fn new(p: &Presentation) -> Self {
+        Collection { media: p.media.clone(), sounds: vec![] }
+    }
+
     /// The sound id for media `m`, `None` when it isn't embedded WAV or AIFF data or the
     /// collection is full.
-    pub fn id(&mut self, p: &Presentation, m: MediaId) -> Option<u32> {
+    pub fn id(&mut self, m: MediaId) -> Option<u32> {
         if let Some(i) = self.sounds.iter().position(|s| s.0 == m) {
             return Some(i as u32 + 1);
         }
-        let item = p.media(m).filter(|i| i.link.is_none())?;
+        let item = self.media.iter().find(|i| i.id == m).filter(|i| i.link.is_none())?;
         let (ext, _) = format(&item.data)?;
         if self.sounds.len() >= MAX_SOUNDS {
             return None;

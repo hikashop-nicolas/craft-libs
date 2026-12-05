@@ -1327,3 +1327,33 @@ fn the_document_lists_its_links_in_order_with_its_slide_counts() {
     // LibreOffice drops the list's last link unless a document identifier comes before it.
     assert!(guid_first);
 }
+
+#[test]
+fn click_sounds_share_the_collection_with_transitions_and_read_back() {
+    let mut p = deck();
+    let chime = p.add_media("chime.wav", "audio/wav", wav(30)).unwrap();
+    let mp3 = p.add_media("song.mp3", "audio/mpeg", b"ID3\x04\0\0\0\0\0\0rest".to_vec()).unwrap();
+    let s = Arc::make_mut(&mut p.slides[0]);
+    s.transition = Some(craft_pptx::Transition { kind: "fade".into(), duration_ms: 750, sound: Some(chime), ..Default::default() });
+    let mut button = shape(1021, [20.0, 20.0, 10.0, 10.0]);
+    button.click = Some(Hyperlink { sound: Some(chime), ..link(Action::NextSlide) });
+    button.hover = Some(Hyperlink { sound: Some(mp3), ..link(Action::PreviousSlide) });
+    s.shapes.push(button);
+    let tb = s.shapes.iter_mut().find(|sh| sh.id == ShapeId(1002)).unwrap();
+    tb.text.as_mut().unwrap().paragraphs[0].runs[1].props.link = Some(Hyperlink { sound: Some(chime), ..link(Action::LastSlide) });
+    let (bytes, lost) = crate::export_report(&p).unwrap();
+    assert!(lost.iter().any(|l| l.contains("click action sounds")), "{lost:?}");
+    let mut sounds = 0;
+    each_record(&records(&bytes), &mut |r| sounds += usize::from(r.kind == 0x07E6));
+    assert_eq!(sounds, 1, "the chime is stored once");
+    let back = read(&bytes);
+    let s = &back.slides[0];
+    let button = find(s, |sh| sh.name == "Shape 1021");
+    let played = button.click.as_ref().and_then(|h| h.sound).unwrap();
+    assert_eq!(back.media(played).unwrap().data.as_slice(), p.media(chime).unwrap().data.as_slice());
+    assert_eq!(s.transition.as_ref().and_then(|t| t.sound), Some(played));
+    assert!(button.hover.as_ref().is_some_and(|h| h.sound.is_none() && h.action == Action::PreviousSlide), "the action stays without its sound");
+    let tb = find(s, |sh| sh.name == "Shape 1002");
+    let run_sound = tb.text.as_ref().unwrap().paragraphs[0].runs.iter().find_map(|r| r.props.link.as_ref()?.sound);
+    assert_eq!(run_sound, Some(played));
+}

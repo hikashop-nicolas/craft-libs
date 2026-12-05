@@ -732,8 +732,8 @@ impl<'a> Ctx<'a> {
         if !scope.master {
             self.spids.insert(raw.spid, s.id);
         }
-        s.click = raw.click.as_ref().and_then(|l| self.targets.resolve(l));
-        s.hover = raw.hover.as_ref().and_then(|l| self.targets.resolve(l));
+        s.click = raw.click.as_ref().and_then(|l| self.action(l));
+        s.hover = raw.hover.as_ref().and_then(|l| self.action(l));
         if !scope.master
             && let Some(data) = raw.anim
             && let Some(a) = crate::anim97::read(data, s.id, &scope.scheme, self.master_build(raw, scope))
@@ -1021,7 +1021,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn text_body(&self, block: &TextBlock, scope: &Scope, props: &Props) -> TextBody {
+    fn text_body(&mut self, block: &TextBlock, scope: &Scope, props: &Props) -> TextBody {
         let inset = |id, d: f64| props.get(id).map_or(d, |v| f64::from(v as i32) / EMU).max(0.0);
         let body = BodyProps {
             inset_l: Some(inset(prop::TEXT_LEFT, 7.2)),
@@ -1044,7 +1044,16 @@ impl<'a> Ctx<'a> {
         TextBody { body, paragraphs: self.paragraphs(block, scope), ..Default::default() }
     }
 
-    fn paragraphs(&self, block: &TextBlock, scope: &Scope) -> Vec<Paragraph> {
+    /// The action `l` performs, with its sound.
+    fn action(&mut self, l: &crate::link::LinkInfo) -> Option<craft_pptx::text::Hyperlink> {
+        let mut h = self.targets.resolve(l)?;
+        if let Some(id) = l.sound() {
+            h.sound = self.sounds.media(&mut self.p, id);
+        }
+        Some(h)
+    }
+
+    fn paragraphs(&mut self, block: &TextBlock, scope: &Scope) -> Vec<Paragraph> {
         let chars = &block.chars;
         let total = chars.len();
         let fields: HashMap<usize, FieldKind> = block.fields.iter().map(|(p, k)| (*p as usize, *k)).collect();
@@ -1082,7 +1091,7 @@ impl<'a> Ctx<'a> {
         let run_at = |starts: &[usize], i: usize| starts.partition_point(|&s| s <= i).checked_sub(1);
         // Linked ranges, resolved once; their ends split runs too.
         let links: Vec<(usize, usize, bool, craft_pptx::text::Hyperlink)> =
-            block.links.iter().filter_map(|(st, en, hover, l)| Some((*st as usize, *en as usize, *hover, self.targets.resolve(l)?))).collect();
+            block.links.iter().filter_map(|(st, en, hover, l)| Some((*st as usize, *en as usize, *hover, self.action(l)?))).collect();
         let mut bounds: Vec<usize> = links.iter().flat_map(|l| [l.0, l.1]).chain(char_starts.iter().copied()).collect();
         bounds.sort_unstable();
         bounds.dedup();

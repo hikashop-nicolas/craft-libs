@@ -289,7 +289,7 @@ impl<'p> Drawing<'p> {
         kids.push(container(rt::CLIENT_DATA, 0, &[placeholder_atom(1, if master { 0x06 } else { 0x0C })]));
         let text = notes.cloned().unwrap_or_default();
         let fonts = self.page.master.theme.fonts.clone();
-        let mut cx = TextCtx { fonts: &mut w.fonts, links: &mut w.links, scheme: &scheme, theme: &fonts, lost: vec![] };
+        let mut cx = TextCtx { fonts: &mut w.fonts, links: &mut w.links, sounds: &mut w.sounds, scheme: &scheme, theme: &fonts, lost: vec![] };
         // The body placeholder's list style, then the notes master's notes style, then 12 points.
         let base = |level: u8| {
             let mut out = LevelStyle::default();
@@ -748,7 +748,14 @@ impl<'p> Drawing<'p> {
                 out
             };
             let scheme = page.scheme.clone();
-            let mut cx = TextCtx { fonts: &mut w.fonts, links: &mut w.links, scheme: &scheme, theme: &master.theme.fonts, lost: vec![] };
+            let mut cx = TextCtx {
+                fonts: &mut w.fonts,
+                links: &mut w.links,
+                sounds: &mut w.sounds,
+                scheme: &scheme,
+                theme: &master.theme.fonts,
+                lost: vec![],
+            };
             let text::Block { records: block, style9 } = text::text_block(t, text_type, &inherited, &mut cx);
             for l in std::mem::take(&mut cx.lost) {
                 w.lose(l);
@@ -1180,7 +1187,16 @@ fn body_props(
 
 /// A shape's click and mouse-over `InteractiveInfo` records.
 fn actions(w: &mut Writer, sh: &Shape) -> Vec<Vec<u8>> {
-    [(&sh.click, 0), (&sh.hover, 1)].into_iter().filter_map(|(h, i)| w.links.info(h.as_ref()?, i)).collect()
+    let mut out = vec![];
+    for (h, i) in [(&sh.click, 0), (&sh.hover, 1)] {
+        let Some(h) = h else { continue };
+        let (sound, lost) = crate::link::sound_id(h, &mut w.sounds);
+        if lost {
+            w.lose(crate::link::LOST_SOUND);
+        }
+        out.extend(w.links.info(h, i, sound));
+    }
+    out
 }
 
 fn rotation_prop(props: &mut Vec<Prop>, x: &Xfrm) {
