@@ -93,6 +93,8 @@ struct Ctx<'a> {
     /// Notes pages converted already. Distinct slides can share a slide id, and so a notes page:
     /// it goes to the first of them only, so its text isn't copied into every one.
     used_notes: HashSet<usize>,
+    /// The current slide's PowerPoint 97 animations, with their order.
+    anims: Vec<(i16, craft_pptx::Animation)>,
 }
 
 /// A page side in master units as points, else `fallback` when it is missing or out of range.
@@ -119,6 +121,7 @@ pub fn convert<'a>(d: &Doc<'a>, pictures: &'a [u8], app: &'a dyn Defaults) -> Pr
         master_props: HashMap::new(),
         app,
         used_notes: HashSet::new(),
+        anims: Vec::new(),
     };
     let environment = d.document.child(rt::ENVIRONMENT);
     if let Some(hf) = doc::headers_footers(&d.document, 3) {
@@ -460,7 +463,12 @@ impl<'a> Ctx<'a> {
             masters: ids,
         };
         let background = if atom.follow_master_background { None } else { drawing.background.as_ref().and_then(|b| self.background(b, &scope)) };
+        self.anims.clear();
         let mut shapes: Vec<Shape> = drawing.shapes.iter().filter_map(|r| self.shape(r, &scope, 0, TOP)).collect();
+        // In the slide's build order; those following the master's order come last.
+        let mut anims = std::mem::take(&mut self.anims);
+        anims.sort_by_key(|(order, _)| (*order < 0, *order.max(&0)));
+        let animations = anims.into_iter().map(|(_, a)| a).collect();
         // The slide's own headers and footers, else the document's for every slide.
         if let Some(hf) = doc::headers_footers(&s.rec, 0).or_else(|| doc::headers_footers(&d.document, 3)) {
             self.footers(&mut shapes, &hf);
@@ -482,6 +490,7 @@ impl<'a> Ctx<'a> {
             background,
             hidden,
             transition,
+            animations,
             show_master_shapes: atom.follow_master_objects,
             notes,
             ..Default::default()
@@ -589,13 +598,22 @@ impl<'a> Ctx<'a> {
             hidden: props.flag(prop::GROUP_BOOLS, 1).unwrap_or(false),
             ..Default::default()
         };
+        if !scope.master
+            && let Some(data) = raw.anim
+            && let Some(a) = crate::anim97::read(data, s.id, &scope.scheme)
+        {
+            self.anims.push(a);
+        }
         if raw.is_group {
             // Children are placed in slide points; the group's child space is its own box.
             let at = s.xfrm.unwrap_or_default();
             let inner = Map::into_group(&at, &raw.group_rect.unwrap_or(anchor));
+            let animated = self.anims.len();
             let children: Vec<Shape> = raw.children.iter().filter_map(|c| self.shape(c, scope, depth + 1, inner)).collect();
             // A table is a group PowerPoint marks as one: its cells and border lines become the table.
-            let is_table = raw.props.get(crate::table::TABLE_PROPERTIES).is_some_and(|f| f & crate::table::IS_TABLE != 0);
+            // A table with animated cells stays a group, so the animations keep their shapes.
+            let is_table =
+                raw.props.get(crate::table::TABLE_PROPERTIES).is_some_and(|f| f & crate::table::IS_TABLE != 0) && self.anims.len() == animated;
             let heights = raw.props.complex(crate::table::TABLE_ROW_PROPERTIES).map(|b| crate::table::row_heights(b, inner.sy));
             if is_table && let Some(t) = crate::table::from_shapes(&children, heights.as_deref()) {
                 s.kind = ShapeKind::Table(t);
