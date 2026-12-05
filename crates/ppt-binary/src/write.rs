@@ -276,13 +276,18 @@ impl Writer<'_> {
         let outline = std::mem::take(&mut d.outline);
         let drawing = d.finish(self, s.background.as_ref());
         let mut kids = vec![slide_atom(geom, &phs, MASTER_ID_BASE + 1 + mi as u32, notes_id, flags)];
-        if s.hidden {
-            let mut info = vec![0u8; 16];
-            info[10] = 0x4; // fHidden
+        if s.hidden || s.transition.is_some() {
+            let (info, dropped, sound) = crate::transition::write(s.transition.as_ref(), s.hidden);
             kids.push(atom(rt::SLIDE_SHOW_SLIDE_INFO, 0, &info));
+            if dropped {
+                self.lose("transitions a .ppt file has no effect for");
+            }
+            if sound {
+                self.lose("transition sounds");
+            }
         }
-        if s.transition.is_some() || !s.animations.is_empty() {
-            self.lose("slide transitions and animations");
+        if !s.animations.is_empty() {
+            self.lose("animations");
         }
         kids.push(drawing);
         kids.push(atom(rt::COLOR_SCHEME, 1, &color_scheme(m)));

@@ -195,3 +195,50 @@ fn a_slides_title_text_is_in_the_slide_list_where_the_outline_reads_it() {
     let title = find(&back.slides[0], |sh| sh.ph_type() == Some(PhType::Title));
     assert_eq!(title.text.as_ref().unwrap().text(), "Quarterly review");
 }
+
+#[test]
+fn transitions_with_a_powerpoint_97_effect_read_back_and_others_are_named() {
+    let kinds = [
+        ("fade", "smoothly"),
+        ("fade", "throughBlack"),
+        ("push", "u"),
+        ("cover", "rd"),
+        ("wipe", "ld"),
+        ("split", "vertIn"),
+        ("shape", "plus"),
+        ("clock", "wedge"),
+    ];
+    let mut p = deck();
+    let template = (*p.slides[1]).clone();
+    p.slides.truncate(1);
+    for (i, (kind, option)) in kinds.iter().enumerate() {
+        let mut s = template.clone();
+        s.id = SlideId(300 + i as u32);
+        s.hidden = i == 0;
+        s.transition = Some(craft_pptx::Transition {
+            kind: (*kind).into(),
+            option: (*option).into(),
+            duration_ms: 750,
+            advance_on_click: i % 2 == 0,
+            advance_after_ms: (i % 2 == 1).then_some(3000 + i as u32),
+            ..Default::default()
+        });
+        p.slides.push(Arc::new(s));
+    }
+    let (bytes, lost) = crate::export_report(&p).unwrap();
+    assert!(lost.is_empty(), "{lost:?}");
+    let back = read(&bytes);
+    assert!(back.slides[0].transition.is_none());
+    for (s, b) in p.slides.iter().zip(&back.slides).skip(1) {
+        let (t, r) = (s.transition.as_ref().unwrap(), b.transition.as_ref().unwrap());
+        assert_eq!((&r.kind, &r.option), (&t.kind, &t.option));
+        assert_eq!((r.advance_on_click, r.advance_after_ms, r.duration_ms), (t.advance_on_click, t.advance_after_ms, t.duration_ms));
+        assert_eq!(b.hidden, s.hidden);
+    }
+
+    let s = Arc::make_mut(&mut p.slides[1]);
+    s.transition.as_mut().unwrap().kind = "vortex".into();
+    let (bytes, lost) = crate::export_report(&p).unwrap();
+    assert!(lost.iter().any(|l| l.contains("transitions")), "{lost:?}");
+    assert!(read(&bytes).slides[1].transition.is_none(), "an effect it couldn't write is no transition");
+}

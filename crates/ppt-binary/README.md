@@ -22,14 +22,17 @@ assert!(craft_ppt_binary::import(b"not a .ppt", &craft_pptx::Plain).is_err());
 - Slides keep their shapes (preset and freeform geometry, groups, rotation and flips), fills,
   lines, shadows, pictures (PNG, JPEG, DIB, TIFF, EMF and WMF), tables (as groups of shapes, the
   way the file stores them), and text with the master's styles resolved into it, along with
-  fields, numbering, headers and footers, notes, and hidden slides.
+  fields, numbering, headers and footers, notes, hidden slides, and their transitions
+  (PowerPoint 97's effects, speed, advancing on a click or after a time).
 - `export(&presentation)` writes a `.ppt` file, and `export_report` also names what the file
-  couldn't keep (once each): slide transitions and animations, tables, charts, audio and video,
-  ink, links and click actions, freeform geometry (written as its box), shapes on layouts, and pictures in formats the
+  couldn't keep (once each): transitions with no PowerPoint 97 effect, transition sounds,
+  animations, tables, charts, audio and video, ink, links and click actions,
+  freeform geometry (written as its box), shapes on layouts, and pictures in formats the
   file can't hold (GIF, WebP, SVG). The file is written as one edit: masters with their colour
   scheme, text styles, background and shapes; slides with their shapes, groups, rotation and
   flips, fills (solid, gradient, picture), lines, shadows, pictures (PNG, JPEG, TIFF, BMP, EMF
-  and WMF), placeholders, and text with its formatting written out; notes pages and hidden slides.
+  and WMF), placeholders, and text with its formatting written out; notes pages, hidden slides and
+  transitions.
 - Damaged files read as far as they can: a broken edit chain falls back to a scan of the edits,
   and unknown or damaged records are skipped. Sizes, counts, nesting and picture decoding are
   bounded.
