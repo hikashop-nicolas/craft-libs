@@ -54,6 +54,7 @@ pub fn export_report(p: &Presentation) -> Result<(Vec<u8>, Vec<String>), WriteEr
         p,
         fonts: Fonts::default(),
         pictures: Pictures::default(),
+        sounds: crate::sound::Collection::default(),
         lost: Vec::new(),
         links: Default::default(),
         drawings: 0,
@@ -75,6 +76,7 @@ pub(crate) struct Writer<'a> {
     pub p: &'a Presentation,
     pub fonts: Fonts,
     pub pictures: Pictures,
+    sounds: crate::sound::Collection,
     pub lost: Vec<String>,
     pub links: crate::link::Links,
     /// Drawings written so far (each one an OfficeArt drawing id) and their shapes.
@@ -82,8 +84,15 @@ pub(crate) struct Writer<'a> {
     shapes_saved: u32,
     /// The next free shape id cluster (1,024 ids each).
     next_cluster: u32,
-    /// (drawing id, cluster, last shape id in it) of each cluster used, for the drawing group.
-    clusters: Vec<(u32, u32, u32)>,
+    /// Each cluster used, for the drawing group.
+    clusters: Vec<Cluster>,
+}
+
+/// A shape id cluster: the drawing that took it, its number and the last shape id used in it.
+struct Cluster {
+    drawing: u32,
+    index: u32,
+    last_spid: u32,
 }
 
 impl Writer<'_> {
@@ -109,7 +118,7 @@ impl Writer<'_> {
         let last = d.clusters.len().saturating_sub(1);
         for (i, c) in d.clusters.iter().enumerate() {
             let used = if i == last { d.next_spid.saturating_sub(1) } else { c * 1024 + 1023 };
-            self.clusters.push((d.id, *c, used));
+            self.clusters.push(Cluster { drawing: d.id, index: *c, last_spid: used });
         }
         self.shapes_saved += d.count;
     }
@@ -303,12 +312,16 @@ impl Writer<'_> {
                 default_style,
             ],
         );
-        let mut dgg =
-            le32(&[self.clusters.iter().map(|c| c.2).max().unwrap_or(1024) + 1, self.clusters.len() as u32 + 1, self.shapes_saved, self.drawings]);
+        let mut dgg = le32(&[
+            self.clusters.iter().map(|c| c.last_spid).max().unwrap_or(1024) + 1,
+            self.clusters.len() as u32 + 1,
+            self.shapes_saved,
+            self.drawings,
+        ]);
         // One entry per cluster, in cluster order: the drawing that owns it and its next free id.
-        self.clusters.sort_unstable_by_key(|c| c.1);
-        for (id, cluster, last) in &self.clusters {
-            dgg.extend_from_slice(&le32(&[*id, last - cluster * 1024 + 1]));
+        self.clusters.sort_unstable_by_key(|c| c.index);
+        for c in &self.clusters {
+            dgg.extend_from_slice(&le32(&[c.drawing, c.last_spid - c.index * 1024 + 1]));
         }
         let mut dgg_kids = vec![atom(FDGG, 0, &dgg)];
         if let Some(b) = self.pictures.bstore() {
@@ -316,8 +329,9 @@ impl Writer<'_> {
         }
         let mut parts = vec![atom_ver(1, rt::DOCUMENT_ATOM, 0, &doc_atom)];
         parts.extend(self.links.list());
+        parts.push(environment);
+        parts.extend(self.sounds.container());
         parts.extend([
-            environment,
             container(rt::DRAWING_GROUP, 0, &[container(rt::DGG_CONTAINER, 0, &dgg_kids)]),
             container(rt::SLIDE_LIST_WITH_TEXT, 1, &masters),
         ]);
@@ -410,13 +424,14 @@ impl Writer<'_> {
         let drawing = d.finish(self, background);
         let mut kids = vec![slide_atom(geom, &phs, MASTER_ID_BASE + 1 + mi as u32, notes_id, flags)];
         if s.hidden || s.transition.is_some() {
-            let t = crate::transition::write(s.transition.as_ref(), s.hidden);
+            let sound = s.transition.as_ref().and_then(|t| t.sound).and_then(|m| self.sounds.id(p, m));
+            let t = crate::transition::write(s.transition.as_ref(), s.hidden, sound);
             kids.push(atom(rt::SLIDE_SHOW_SLIDE_INFO, 0, &t.info));
             if t.dropped {
                 self.lose("transitions a .ppt file has no effect for");
             }
             if t.sound {
-                self.lose("transition sounds");
+                self.lose("transition sounds that aren't embedded WAV or AIFF");
             }
             if t.shortened {
                 self.lose("waits before advancing past 23:59:59 (written as 23:59:59)");

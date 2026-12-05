@@ -137,7 +137,8 @@ pub(crate) fn split_levels(a: &Animation, depth: u8, text: &craft_pptx::text::Te
         let own = level < depth || out.is_empty();
         let mut step = Animation { paragraph: Some(i as u32), text_build: TextBuild::AsOne, ..a.clone() };
         if !own {
-            (step.start, step.delay_ms) = (AnimStart::WithPrevious, 0);
+            // With the paragraph it belongs to, after the same delay.
+            step.start = AnimStart::WithPrevious;
         }
         out.push(step);
     }

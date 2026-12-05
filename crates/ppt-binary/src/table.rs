@@ -60,7 +60,7 @@ fn row_lines(ys: &[f64], heights: &[f64]) -> Option<Vec<f64>> {
     }
     // Snap to the cell edges so cells still find their rows; two lines on one edge are no rows.
     let snapped: Vec<f64> = lines.iter().map(|l| ys.iter().copied().find(|y| (y - l).abs() < SNAP).unwrap_or(*l)).collect();
-    snapped.windows(2).all(|w| w[1] > w[0]).then_some(snapped)
+    (snapped.windows(2).all(|w| w[1] > w[0]) && ys.iter().all(|y| at(&snapped, *y).is_some())).then_some(snapped)
 }
 
 /// Whether a shape can be a cell: a plain upright rectangle.
@@ -98,8 +98,9 @@ fn visible(l: Option<&Line>) -> Option<Line> {
 /// The table a table group's shapes (cells and border lines, in slide points) describe, with the
 /// rows' heights when the group has them.
 pub(crate) fn from_shapes(children: &[Shape], heights: Option<&[f64]>) -> Option<Table> {
-    // Anything but cells and lines (a picture, a group) is not a table.
-    if children.iter().any(|s| !is_border(s) && !is_cell(s)) {
+    // Anything but cells and lines (a picture, a group) is not a table, nor is a hidden shape,
+    // which a cell or border can't keep hidden.
+    if children.iter().any(|s| s.hidden || (!is_border(s) && !is_cell(s))) {
         return None;
     }
     let cells: Vec<(&Shape, Xfrm)> = children.iter().filter(|s| !is_border(s)).filter_map(|s| Some((s, s.xfrm?))).collect();
@@ -118,8 +119,11 @@ pub(crate) fn from_shapes(children: &[Shape], heights: Option<&[f64]>) -> Option
     if nr * nc > craft_pptx::table::MAX_CELLS {
         return None;
     }
-    // The grid area of the cell shape holding each grid cell (0: none yet).
-    let mut claimed = vec![0usize; nr * nc];
+    // The grid area and placed index of the cell shape holding each grid cell (area 0: none yet).
+    let mut claimed = vec![(0usize, 0usize); nr * nc];
+    // Grid cells visited in all, so stacked covered shapes can't make the work grow past the grid's.
+    let mut budget = 4 * craft_pptx::table::MAX_CELLS;
+    let mut outlines: Vec<([usize; 4], Line)> = vec![];
     let mut t = Table {
         cols: xs.windows(2).map(|w| w[1] - w[0]).collect(),
         rows: ys.windows(2).map(|w| Row { height: w[1] - w[0], cells: vec![Cell::new(""); nc] }).collect(),
@@ -139,19 +143,24 @@ pub(crate) fn from_shapes(children: &[Shape], heights: Option<&[f64]>) -> Option
         })
         .collect::<Option<_>>()?;
     placed.sort_by_key(|(_, [c0, c1, r0, r1])| std::cmp::Reverse((c1 - c0) * (r1 - r0)));
-    for (s, [c0, c1, r0, r1]) in placed {
+    for (n, (s, [c0, c1, r0, r1])) in placed.into_iter().enumerate() {
         let area = (c1 - c0) * (r1 - r0);
+        budget = budget.checked_sub(area)?;
         let slots = || (r0..r1).flat_map(move |r| (c0..c1).map(move |c| r * nc + c));
-        if slots().any(|i| claimed[i] != 0) {
-            // An empty cell inside a larger one is a merged-away cell; any other overlap is not a table.
+        if slots().any(|i| claimed[i].0 != 0) {
+            // An empty cell inside one larger cell is a merged-away cell; any other overlap is not a table.
             let empty = s.text.as_ref().is_none_or(|t| t.text().trim().is_empty());
-            if empty && slots().all(|i| claimed[i] > area) {
+            let first = claimed[r0 * nc + c0];
+            if empty && first.0 > area && slots().all(|i| claimed[i] == first) {
                 continue;
             }
             return None;
         }
         for i in slots() {
-            claimed[i] = area;
+            claimed[i] = (area, n + 1);
+        }
+        if let Some(l) = visible(s.line.as_ref()) {
+            outlines.push(([c0, c1, r0, r1], l));
         }
         let mut cell = Cell { grid_span: (c1 - c0) as u32, row_span: (r1 - r0) as u32, ..Cell::new("") };
         let mut text = s.text.clone().unwrap_or_default();
@@ -173,14 +182,19 @@ pub(crate) fn from_shapes(children: &[Shape], heights: Option<&[f64]>) -> Option
         }
         t.rows[r0].cells[c0] = cell;
     }
-    place_lines(&mut t, &xs, &ys, children)?;
+    // A grid cell no shape holds: the shapes are no clean grid.
+    if claimed.iter().any(|c| c.0 == 0) {
+        return None;
+    }
+    place_lines(&mut t, &xs, &ys, children, &outlines)?;
     t.normalize();
     Some(t)
 }
 
 /// Gives the cells of `t` (on grid lines `xs`, `ys`) the border and diagonal lines among
-/// `children`; `None` when a line is not one a cell can hold.
-fn place_lines(t: &mut Table, xs: &[f64], ys: &[f64], children: &[Shape]) -> Option<()> {
+/// `children` and the cell shapes' own outlines (`outlines`, by grid area); `None` when a line
+/// is not one a cell can hold.
+fn place_lines(t: &mut Table, xs: &[f64], ys: &[f64], children: &[Shape], outlines: &[([usize; 4], Line)]) -> Option<()> {
     let (nr, nc) = (t.n_rows(), t.n_cols());
     let own = owners(t);
     // Each grid cell's side lines, then each cell's: its sides' segments must agree.
@@ -195,11 +209,33 @@ fn place_lines(t: &mut Table, xs: &[f64], ys: &[f64], children: &[Shape]) -> Opt
             }
         }
     };
+    // A cell shape's outline is a line along each of its sides.
+    for ([c0, c1, r0, r1], line) in outlines {
+        for c in *c0..*c1 {
+            for (r, side, other) in [(*r0, 2, r0.checked_sub(1).map(|o| (o, 3))), (*r1 - 1, 3, (*r1 < nr).then_some((*r1, 2)))] {
+                mark(r, c, side, line)?;
+                if let Some((o, k)) = other {
+                    mark(o, c, k, line)?;
+                }
+            }
+        }
+        for r in *r0..*r1 {
+            for (c, side, other) in [(*c0, 0, c0.checked_sub(1).map(|o| (o, 1))), (*c1 - 1, 1, (*c1 < nc).then_some((*c1, 0)))] {
+                mark(r, c, side, line)?;
+                if let Some((o, k)) = other {
+                    mark(r, o, k, line)?;
+                }
+            }
+        }
+    }
     // Grid indices of a line's ends along one axis, low first.
     let ends = |lines: &[f64], a: f64, b: f64| Some((at(lines, a.min(b))?, at(lines, a.max(b))?));
     let mut diagonals = vec![];
     for s in children.iter().filter(|s| is_border(s)) {
         let (Some(x), Some(line)) = (s.xfrm, s.line.as_ref()) else { continue };
+        if x.rot != 0.0 {
+            return None;
+        }
         if x.h.abs() < SNAP {
             let yi = at(ys, x.y)?;
             let (lo, hi) = ends(xs, x.x, x.x + x.w)?;
@@ -264,9 +300,15 @@ fn set_borders(t: &mut Table, own: &[(usize, usize)], segs: &[Option<Line>]) -> 
             let mut borders: [Option<Line>; 4] = Default::default();
             for (k, slots) in side.iter().enumerate() {
                 let lines: Vec<Option<&Line>> = slots.iter().map(|&(y, x)| segs[(y * nc + x) * 4 + k].as_ref()).collect();
-                // A side drawn in parts, or in two lines, is not one cell border.
                 if lines.iter().any(|l| *l != lines[0]) {
-                    return None;
+                    // A side drawn in parts holds its neighbours' borders, which they keep; at the
+                    // table's edge it is no cell border.
+                    let inside = [c > 0, c1 < nc, r > 0, r1 < nr][k];
+                    if !inside {
+                        return None;
+                    }
+                    borders[k] = Some(Line::none());
+                    continue;
                 }
                 borders[k] = Some(lines[0].cloned().unwrap_or_else(Line::none));
             }

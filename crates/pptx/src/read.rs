@@ -371,8 +371,6 @@ fn max_cnvpr(el: &El, m: &mut u32) {
     }
 }
 
-/// The theme of a `.thmx` theme file (its `officeDocument` is a theme part), or of the first
-/// master of a `.pptx` / `.potx`, with the media its format scheme uses (ids from 1).
 /// The animations a `p:timing` element's markup describes; see [`crate::anim::animations_from_timing`].
 pub(crate) fn animations_from_timing(xml: &[u8], lookup: &dyn Fn(u32) -> Option<crate::ShapeId>, shapes: &[crate::Shape]) -> Vec<crate::Animation> {
     match craft_xml::parse(xml) {
@@ -381,6 +379,8 @@ pub(crate) fn animations_from_timing(xml: &[u8], lookup: &dyn Fn(u32) -> Option<
     }
 }
 
+/// The theme of a `.thmx` theme file (its `officeDocument` is a theme part), or of the first
+/// master of a `.pptx` / `.potx`, with the media its format scheme uses (ids from 1).
 pub fn import_theme(bytes: &[u8]) -> Result<(crate::theme::Theme, Vec<MediaItem>), Error> {
     let pkg = Package::open(bytes)?;
     let target = pkg.rels("").first("officeDocument").map(|r| r.target.clone());
