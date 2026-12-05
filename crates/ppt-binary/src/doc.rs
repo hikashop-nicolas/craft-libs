@@ -104,6 +104,8 @@ pub struct Doc<'a> {
     pub masters: Vec<Listed<'a>>,
     pub slides: Vec<Listed<'a>>,
     pub notes: Vec<Listed<'a>>,
+    /// The `NotesContainer` the document atom names as the notes master.
+    pub notes_master: Option<Rec<'a>>,
     /// Slides the slide list names but whose objects couldn't be found: what a damaged file lost.
     pub lost: Vec<String>,
 }
@@ -197,7 +199,9 @@ pub fn read<'a>(current_user: &[u8], stream: &'a [u8]) -> Result<Doc<'a>, PptErr
     if lookup_kind(&persist, stream, rt::CRYPT_SESSION) {
         return Err(PptError::Encrypted);
     }
-    let mut doc = Doc { document, masters: vec![], slides: vec![], notes: vec![], lost: vec![] };
+    let notes_master =
+        document.child(rt::DOCUMENT_ATOM).and_then(|a| a.u32(24)).filter(|&id| id != 0).and_then(lookup).filter(|r| r.kind == rt::NOTES);
+    let mut doc = Doc { document, masters: vec![], slides: vec![], notes: vec![], notes_master, lost: vec![] };
     // Each object is listed once. PowerPoint never lists one twice, and a hostile file that lists a
     // big drawing many times would otherwise have it converted again for every listing (shapes ×
     // listings, from linear input).
@@ -274,6 +278,8 @@ pub struct DocumentAtom {
     pub notes_w: i32,
     pub notes_h: i32,
     pub first_slide_number: u16,
+    /// `fOmitTitlePlace`: the document's footers skip title slides.
+    pub omit_title: bool,
 }
 
 impl Doc<'_> {
@@ -285,6 +291,7 @@ impl Doc<'_> {
             notes_w: a.i32(8)?,
             notes_h: a.i32(12)?,
             first_slide_number: a.u16(32).unwrap_or(1),
+            omit_title: a.u8(37).is_some_and(|b| b != 0),
         })
     }
 }
@@ -375,10 +382,13 @@ pub fn headers_footers(container: &Rec, instance: u16) -> Option<HeadersFooters>
 
 /// The records in a `ProgTags`' `___PPT9` tag (its data is an atom whose body holds records).
 pub fn ppt9_data<'a>(tags: &Rec<'a>) -> Option<&'a [u8]> {
-    let ppt9 = tags
-        .children_of(rt::PROG_BINARY_TAG)
-        .find(|tag| tag.child(rt::CSTRING).is_some_and(|name| cstring_units(name.data).eq("___PPT9".encode_utf16())));
-    ppt9.and_then(|t| t.child(rt::BINARY_TAG_DATA)).map(|d| d.data)
+    binary_tag_data(tags, "___PPT9")
+}
+
+/// The records in the binary tag `name` of a `ProgTags`.
+pub fn binary_tag_data<'a>(tags: &Rec<'a>, name: &str) -> Option<&'a [u8]> {
+    let tag = tags.children_of(rt::PROG_BINARY_TAG).find(|tag| tag.child(rt::CSTRING).is_some_and(|n| cstring_units(n.data).eq(name.encode_utf16())));
+    tag.and_then(|t| t.child(rt::BINARY_TAG_DATA)).map(|d| d.data)
 }
 
 /// The PowerPoint 2000 paragraph formatting of the slides' outline text ([MS-PPT] §2.4.22.10,

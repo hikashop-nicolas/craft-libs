@@ -10,7 +10,7 @@ mod text;
 
 use std::collections::HashMap;
 
-use craft_pptx::{LayoutType, Master, Presentation, Rgba, SchemeSlot, Slide, TextBody};
+use craft_pptx::{LayoutType, Master, PhType, Presentation, Rgba, SchemeSlot, Slide, TextBody};
 
 use crate::doc::rt;
 use draw::{Drawing, Page, PageKind, Pictures};
@@ -116,21 +116,33 @@ impl Writer<'_> {
 
     fn write(&mut self) -> Result<Vec<u8>, WriteError> {
         let p = self.p;
+        // What the presentation holds beyond its pages that isn't written.
+        for (has, what) in [
+            (!p.sections.is_empty(), "sections"),
+            (p.handout_master.is_some(), "the handout master"),
+            (!p.embedded_fonts.is_empty(), "embedded fonts"),
+            (p.props != craft_pptx::Properties::default(), "document properties"),
+        ] {
+            if has {
+                self.lose(what);
+            }
+        }
         let n_masters = p.masters.len() as u32;
         let n_slides = p.slides.len() as u32;
         if n_slides > 10_000 {
             return Err(WriteError::TooLarge(format!("{n_slides} slides")));
         }
-        let has_notes = p.slides.iter().any(|s| !s.notes.is_empty());
+        // A notes master when a slide has notes, or the presentation brings its own.
+        let has_notes = p.notes_master.is_some() || p.slides.iter().any(|s| has_notes_page(s));
         // Every master, slide and notes page is a drawing, and a drawing id is at most 4,094.
-        let n_drawings = n_masters as usize + p.slides.len() + p.slides.iter().filter(|s| !s.notes.is_empty()).count() + usize::from(has_notes);
+        let n_drawings = n_masters as usize + p.slides.len() + p.slides.iter().filter(|s| has_notes_page(s)).count() + usize::from(has_notes);
         if n_drawings > MAX_DRAWINGS {
             return Err(WriteError::TooLarge(format!("{n_drawings} pages")));
         }
         // Persist ids: 1 the document, then the masters, the slides, the notes pages, the notes master.
         let master_pid = |i: u32| 2 + i;
         let slide_pid = |i: u32| 2 + n_masters + i;
-        let noted: Vec<usize> = p.slides.iter().enumerate().filter(|(_, s)| !s.notes.is_empty()).map(|(i, _)| i).collect();
+        let noted: Vec<usize> = p.slides.iter().enumerate().filter(|(_, s)| has_notes_page(s)).map(|(i, _)| i).collect();
         let notes_pid = |k: u32| 2 + n_masters + n_slides + k;
         let notes_master_pid = 2 + n_masters + n_slides + noted.len() as u32;
         let notes_id = |k: u32| FIRST_SLIDE_ID + n_slides + k;
@@ -143,9 +155,9 @@ impl Writer<'_> {
         let mut outlines = Vec::with_capacity(p.slides.len());
         for (i, s) in p.slides.iter().enumerate() {
             let k = noted.iter().position(|&n| n == i).map(|k| notes_id(k as u32)).unwrap_or(0);
-            let (rec, outline) = self.slide(s, k);
+            let (rec, outline, other) = self.slide(s, k);
             objects.push((slide_pid(i as u32), rec));
-            outlines.push(outline);
+            outlines.push((outline, other));
         }
         for (k, &i) in noted.iter().enumerate() {
             let rec = self.notes(&p.slides[i], FIRST_SLIDE_ID + i as u32);
@@ -162,25 +174,27 @@ impl Writer<'_> {
         let slides_list: Vec<Vec<u8>> = outlines
             .iter()
             .enumerate()
-            .flat_map(|(i, blocks)| {
+            .flat_map(|(i, (blocks, other))| {
                 let i = i as u32;
-                let head = atom(rt::SLIDE_PERSIST_ATOM, 0, &le32(&[slide_pid(i), 0, blocks.len() as u32, FIRST_SLIDE_ID + i, 0]));
+                // fNonOutlineData: the slide has more than its outline text.
+                let flags = if *other { 0x4 } else { 0 };
+                let head = atom(rt::SLIDE_PERSIST_ATOM, 0, &le32(&[slide_pid(i), flags, blocks.len() as u32, FIRST_SLIDE_ID + i, 0]));
                 std::iter::once(head).chain(blocks.iter().map(|b| b.block.clone()))
             })
             .collect();
-        // The outline text's numbering, in the document's PowerPoint 2000 tag: for a numbered
-        // slide, one entry for each of its blocks, by text type, in order.
-        let mut numbering = vec![];
-        for (i, blocks) in outlines.iter().enumerate() {
+        // The outline text's numbering, in one container of the document's PowerPoint 2000 tag:
+        // for a numbered slide, a header (instance = outline index) and style for each block.
+        let mut entries = vec![];
+        for (i, (blocks, _)) in outlines.iter().enumerate() {
             if blocks.iter().all(|b| b.style9.is_none()) {
                 continue;
             }
-            for b in blocks {
-                let header = atom(rt::OUTLINE_TEXT_PROPS_HEADER, 0, &le32(&[FIRST_SLIDE_ID + i as u32, b.text_type]));
-                let style = atom(rt::STYLE_TEXT_PROP9, 0, b.style9.as_deref().unwrap_or_default());
-                numbering.push(container(rt::OUTLINE_TEXT_PROPS9, 0, &[header, style]));
+            for (k, b) in blocks.iter().enumerate() {
+                entries.push(atom(rt::OUTLINE_TEXT_PROPS_HEADER, k as u16, &le32(&[FIRST_SLIDE_ID + i as u32, b.text_type])));
+                entries.push(atom(rt::STYLE_TEXT_PROP9, 0, b.style9.as_deref().unwrap_or_default()));
             }
         }
+        let numbering = if entries.is_empty() { vec![] } else { vec![container(rt::OUTLINE_TEXT_PROPS9, 0, &entries)] };
         let notes_list: Vec<Vec<u8>> = (0..noted.len() as u32).map(|k| persist(notes_pid(k), notes_id(k))).collect();
         let document = self.document(if has_notes { notes_master_pid } else { 0 }, masters_list, slides_list, notes_list, &numbering);
         objects.insert(0, (1, document));
@@ -226,6 +240,10 @@ impl Writer<'_> {
         if !pictures.is_empty() {
             streams.push(("Pictures", &pictures));
         }
+        // The compound file holds every stream's bytes: refuse before building one past its limit.
+        if streams.iter().map(|(_, b)| b.len()).sum::<usize>() > 1 << 31 {
+            return Err(WriteError::TooLarge("the file".into()));
+        }
         let summary = crate::props::summary(self.p);
         // The document's identifier: a digest of its records, so the same deck gets the same one.
         let id = <md4::Md4 as md4::Digest>::digest(&stream).into();
@@ -243,15 +261,26 @@ impl Writer<'_> {
     fn document(&mut self, notes_master: u32, masters: Vec<Vec<u8>>, slides: Vec<Vec<u8>>, notes: Vec<Vec<u8>>, numbering: &[Vec<u8>]) -> Vec<u8> {
         let p = self.p;
         // Page sizes run from 1 to 56 inches ([MS-PPT] `DocumentAtom`).
-        let sizes = [p.slide_size.width, p.slide_size.height, p.notes_size.width, p.notes_size.height].map(|v| (v * MU).round());
+        // A side that isn't a number is written as the usual page's.
+        let side = |v: f64, usual: f64| if v.is_finite() { v } else { usual };
+        if [p.slide_size.width, p.slide_size.height, p.notes_size.width, p.notes_size.height].iter().any(|v| !v.is_finite()) {
+            self.lose("page sizes that aren't numbers (written as a 10 by 7.5 inch page)");
+        }
+        let sizes =
+            [side(p.slide_size.width, 720.0), side(p.slide_size.height, 540.0), side(p.notes_size.width, 540.0), side(p.notes_size.height, 720.0)]
+                .map(|v| (v * MU).round());
         if sizes.iter().any(|v| !(576.0..=32256.0).contains(v)) {
             self.lose("page sizes outside 1 to 56 inches (written at the nearest)");
         }
         let mut doc_atom = le32(&sizes.map(|v| v.clamp(576.0, 32256.0) as u32));
         doc_atom.extend_from_slice(&le32(&[1, 2, notes_master, 0]));
-        doc_atom.extend_from_slice(&(p.first_slide_number.clamp(0, 9999) as u16).to_le_bytes());
+        if p.first_slide_number > 9999 {
+            self.lose("first slide numbers past 9999 (written as 9999)");
+        }
+        doc_atom.extend_from_slice(&(p.first_slide_number.min(9999) as u16).to_le_bytes());
         doc_atom.extend_from_slice(&slide_size_type(p).to_le_bytes());
-        doc_atom.extend_from_slice(&[0, 0, 0, 1]); // fSaveWithFonts, fOmitTitlePlace, fRightToLeft, fShowComments
+        // fSaveWithFonts, fOmitTitlePlace, fRightToLeft, fShowComments
+        doc_atom.extend_from_slice(&[0, u8::from(p.header_footer.hide_on_title), 0, 1]);
         let m0 = &p.masters[0];
         let scheme = m0.scheme();
         let default_style = {
@@ -303,6 +332,13 @@ impl Writer<'_> {
         if !notes.is_empty() {
             parts.push(container(rt::SLIDE_LIST_WITH_TEXT, 2, &notes));
         }
+        let mut lost = vec![];
+        let ids: std::collections::HashMap<craft_pptx::SlideId, u32> =
+            p.slides.iter().enumerate().map(|(i, s)| (s.id, FIRST_SLIDE_ID + i as u32)).collect();
+        parts.extend(crate::show::write(p, &|id| ids.get(&id).copied(), &mut |l| lost.push(l)));
+        for l in lost {
+            self.lose(l);
+        }
         parts.push(atom(END_DOCUMENT, 0, &[]));
         container(rt::DOCUMENT, 0, &parts)
     }
@@ -321,7 +357,8 @@ impl Writer<'_> {
         let colors = m.scheme();
         let mut cx = TextCtx { fonts: &mut self.fonts, links: &mut self.links, scheme: &colors, theme: &m.theme.fonts, lost: vec![] };
         // Title and body, with the master's title, body, date, slide number and footer.
-        let mut kids = vec![slide_atom(1, &[1, 2, 7, 9, 8, 0, 0, 0], 0, 0, 0), atom(rt::COLOR_SCHEME, 1, &scheme)];
+        // The scheme in the master's scheme list (instance 6), and as its own after the drawing.
+        let mut kids = vec![slide_atom(1, &[1, 2, 7, 9, 8, 0, 0, 0], 0, 0, 0), atom(rt::COLOR_SCHEME, 6, &scheme)];
         for (instance, style) in [
             (0, &m.title_style),
             (1, &m.body_style),
@@ -338,11 +375,12 @@ impl Writer<'_> {
             self.lose(l);
         }
         kids.push(drawing);
+        kids.push(atom(rt::COLOR_SCHEME, 1, &scheme));
         container(rt::MAIN_MASTER, 0, &kids)
     }
 
     /// The slide's record, and its outline text blocks for the slide list.
-    fn slide(&mut self, s: &Slide, notes_id: u32) -> (Vec<u8>, Vec<draw::OutlineBlock>) {
+    fn slide(&mut self, s: &Slide, notes_id: u32) -> (Vec<u8>, Vec<draw::OutlineBlock>, bool) {
         let p = self.p;
         let (mi, kind) =
             p.masters.iter().enumerate().find_map(|(i, m)| m.layout(s.layout).map(|l| (i, l.kind))).unwrap_or((0, LayoutType::TitleAndContent));
@@ -368,7 +406,8 @@ impl Writer<'_> {
         for sh in &s.shapes {
             d.shape(self, sh);
         }
-        let outline = d.take_outline(self);
+        let outline = d.take_outline(&phs);
+        let other = d.shape_count() > outline.len();
         let drawing = d.finish(self, background);
         let mut kids = vec![slide_atom(geom, &phs, MASTER_ID_BASE + 1 + mi as u32, notes_id, flags)];
         if s.hidden || s.transition.is_some() {
@@ -380,6 +419,9 @@ impl Writer<'_> {
             if t.sound {
                 self.lose("transition sounds");
             }
+            if t.shortened {
+                self.lose("waits before advancing past 23:59:59 (written as 23:59:59)");
+            }
             if t.rounded {
                 self.lose("transition lengths other than 0.25, 0.5 or 0.75 seconds (written at the nearest)");
             }
@@ -389,13 +431,21 @@ impl Writer<'_> {
         }
         kids.push(drawing);
         kids.push(atom(rt::COLOR_SCHEME, 1, &colors));
-        (container(rt::SLIDE, 0, &kids), outline)
+        let mut lost = vec![];
+        let comments = crate::comment::write(&s.comments, &mut |l| lost.push(l));
+        for l in lost {
+            self.lose(l);
+        }
+        if !comments.is_empty() {
+            kids.push(draw::binary_tag("___PPT10", &comments));
+        }
+        (container(rt::SLIDE, 0, &kids), outline, other)
     }
 
     fn notes(&mut self, s: &Slide, slide_id: u32) -> Vec<u8> {
         let p = self.p;
-        let m = &p.masters[0];
-        let (w, h) = (p.notes_size.width.max(1.0), p.notes_size.height.max(1.0));
+        let m = p.notes_master.as_deref().unwrap_or(&p.masters[0]);
+        let (w, h) = (written_side(p.notes_size.width, 540.0), written_side(p.notes_size.height, 720.0));
         let mut d = Drawing::new(self, Page { scheme: m.scheme(), master: m, layout: None, owner: PageKind::Notes });
         d.notes_page(self, w, h, Some(&s.notes));
         let drawing = d.finish(self, None);
@@ -405,13 +455,21 @@ impl Writer<'_> {
         container(rt::NOTES, 0, &[atom_ver(1, rt::NOTES_ATOM, 0, &na), drawing, atom(rt::COLOR_SCHEME, 1, &color_scheme(m))])
     }
 
+    /// The notes master: the presentation's own (its slide image and notes places, other
+    /// shapes and background), else the usual one.
     fn notes_master(&mut self) -> Vec<u8> {
         let p = self.p;
-        let m = &p.masters[0];
-        let (w, h) = (p.notes_size.width.max(1.0), p.notes_size.height.max(1.0));
+        let m = p.notes_master.as_deref().unwrap_or(&p.masters[0]);
+        let own = p.notes_master.is_some();
+        let (w, h) = (written_side(p.notes_size.width, 540.0), written_side(p.notes_size.height, 720.0));
         let mut d = Drawing::new(self, Page { scheme: m.scheme(), master: m, layout: None, owner: PageKind::Notes });
         d.notes_page(self, w, h, None::<&TextBody>);
-        let drawing = d.finish(self, None);
+        if own {
+            for sh in m.shapes.iter().filter(|s| !matches!(s.ph_type(), Some(PhType::SlideImage | PhType::Body))) {
+                d.shape(self, sh);
+            }
+        }
+        let drawing = d.finish(self, m.background.as_ref().filter(|_| own));
         let mut na = le32(&[0]);
         na.extend_from_slice(&0u16.to_le_bytes());
         na.extend_from_slice(&[0; 2]);
@@ -422,6 +480,16 @@ impl Writer<'_> {
 const TEXT_SI_EXCEPTION: u16 = 0x0FA9;
 const END_DOCUMENT: u16 = 0x03EA;
 const FDGG: u16 = 0xF006;
+
+/// A page side as the document atom holds it: 1 to 56 inches, the usual one when it isn't a number.
+fn written_side(v: f64, usual: f64) -> f64 {
+    (if v.is_finite() { v } else { usual }).clamp(72.0, 4032.0)
+}
+
+/// Whether a slide's notes make a notes page: text, or a field with no text cached.
+fn has_notes_page(s: &Slide) -> bool {
+    !s.notes.is_empty() || s.notes.paragraphs.iter().any(|p| p.runs.iter().any(|r| matches!(r.kind, craft_pptx::text::RunKind::Field { .. })))
+}
 
 /// The document's slide header and footer settings (`SlideHeadersFootersContainer`).
 fn headers_footers(hf: &craft_pptx::HeaderFooter) -> Option<Vec<u8>> {

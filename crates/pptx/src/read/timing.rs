@@ -151,8 +151,14 @@ fn place_by_parent_delays(out: &mut [(Animation, u32, String, bool)], at: &[(Opt
         // Only a file that lists effects out of time order needs this: files PowerPoint or DeckCraft
         // save are in order, and their reading stays exactly as before.
         if abs.is_sorted() {
-            // A delay on the nodes around the group's first effect still holds the whole group back.
-            out[idx[0]].0.delay_ms = abs[0];
+            // A delay on the nodes around the group's first effect still holds it back, and the
+            // effects starting with it, which count from the click too.
+            for (n, &i) in idx.iter().enumerate() {
+                if n > 0 && out[i].0.start != AnimStart::WithPrevious {
+                    break;
+                }
+                out[i].0.delay_ms = abs[n];
+            }
             continue;
         }
         let flat = flat_starts(&idx.iter().map(|&i| &out[i].0).collect::<Vec<_>>());
