@@ -471,6 +471,9 @@ pub enum FieldKind {
     DateTime,
 }
 
+/// Linked ranges one text block may hold; more are left out.
+const MAX_TEXT_LINKS: usize = 10_000;
+
 /// A block of text with its formatting runs.
 #[derive(Clone, Debug, Default)]
 pub struct TextBlock {
@@ -490,6 +493,8 @@ pub struct TextBlock {
     /// The shape's own PowerPoint 2000 paragraph formatting (its `___PPT9` tag), for text that is
     /// not outline text.
     pub numbering: Option<Vec<Pf9>>,
+    /// Linked character ranges: (start, end, mouse over rather than click, action).
+    pub links: Vec<(u32, u32, bool, crate::link::LinkInfo)>,
 }
 
 /// Read a text block from a run of records starting at its `TextHeaderAtom` (inside a client text
@@ -500,6 +505,7 @@ pub fn read_block<'a>(records: impl Iterator<Item = Rec<'a>>) -> Option<TextBloc
     let mut b = TextBlock::default();
     let mut started = false;
     let mut style: Option<Rec> = None;
+    let mut action = None;
     for r in records {
         match r.kind {
             rt::TEXT_HEADER if started => break,
@@ -515,6 +521,13 @@ pub fn read_block<'a>(records: impl Iterator<Item = Rec<'a>>) -> Option<TextBloc
             rt::OUTLINE_TEXT_REF => b.outline_ref = r.u32(0),
             rt::SLIDE_NUMBER_MC => b.fields.extend(r.u32(0).map(|p| (p, FieldKind::SlideNumber))),
             rt::DATETIME_MC | rt::GENERIC_DATE_MC => b.fields.extend(r.u32(0).map(|p| (p, FieldKind::DateTime))),
+            // An action, then the text range it anchors to.
+            crate::link::INTERACTIVE_INFO => action = crate::link::info(&r),
+            crate::link::TEXT_INTERACTIVE_INFO if b.links.len() < MAX_TEXT_LINKS => {
+                if let (Some(a), Some(st), Some(en)) = (action.take(), r.u32(0), r.u32(4)) {
+                    b.links.push((st, en, r.instance == 1, a));
+                }
+            }
             _ => {}
         }
     }

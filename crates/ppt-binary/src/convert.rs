@@ -98,9 +98,13 @@ struct Ctx<'a> {
     /// The current slide's shapes by their id in the file.
     spids: HashMap<u32, ShapeId>,
     /// File shape ids the current slide's PowerPoint 2002 timeline animates.
-    targets: HashSet<u32>,
+    anim_targets: HashSet<u32>,
     /// Shapes met so far that an animation targets.
     animated: usize,
+    /// Hyperlinks and slides that actions point at.
+    targets: crate::link::Targets,
+    /// Slide ids already given to a slide.
+    used_slide_ids: HashSet<SlideId>,
 }
 
 /// A page side in master units as points, else `fallback` when it is missing or out of range.
@@ -129,9 +133,22 @@ pub fn convert<'a>(d: &Doc<'a>, pictures: &'a [u8], app: &'a dyn Defaults) -> Pr
         used_notes: HashSet::new(),
         anims: Vec::new(),
         spids: HashMap::new(),
-        targets: HashSet::new(),
+        anim_targets: HashSet::new(),
         animated: 0,
+        targets: crate::link::Targets::read(&d.document),
+        used_slide_ids: HashSet::new(),
     };
+    // Slides get their ids first, so links to later slides can name them.
+    for s in d.slides.iter().filter(|s| s.rec.kind == rt::SLIDE) {
+        if !cx.targets.slides.contains_key(&s.slide_id)
+            && let Some(id) = cx.alloc()
+        {
+            cx.targets.slides.insert(s.slide_id, SlideId(id));
+        }
+        if let Some(id) = cx.targets.slides.get(&s.slide_id) {
+            cx.targets.order.push(*id);
+        }
+    }
     let environment = d.document.child(rt::ENVIRONMENT);
     if let Some(hf) = doc::headers_footers(&d.document, 3) {
         cx.p.header_footer = craft_pptx::HeaderFooter {
@@ -447,7 +464,11 @@ impl<'a> Ctx<'a> {
             let (kinds, first) = find.layouts.get(index)?;
             kinds.iter().find(|(k, _)| *k == kind).map(|(_, id)| *id).or(*first)
         })?;
-        let id = SlideId(self.alloc()?);
+        let id = match self.targets.slides.get(&s.slide_id).copied().filter(|id| !self.used_slide_ids.contains(id)) {
+            Some(id) => id,
+            None => SlideId(self.alloc()?),
+        };
+        self.used_slide_ids.insert(id);
         let drawing = draw::drawing(&s.rec);
         // The n-th outline block of a text type takes the n-th numbering entry for that type.
         let mut seen: HashMap<u32, usize> = HashMap::new();
@@ -474,7 +495,7 @@ impl<'a> Ctx<'a> {
         let background = if atom.follow_master_background { None } else { drawing.background.as_ref().and_then(|b| self.background(b, &scope)) };
         self.anims.clear();
         self.spids.clear();
-        self.targets = crate::anim10::targets(&s.rec);
+        self.anim_targets = crate::anim10::targets(&s.rec);
         let mut shapes: Vec<Shape> = drawing.shapes.iter().filter_map(|r| self.shape(r, &scope, 0, TOP)).collect();
         // In the slide's build order; those following the master's order come last.
         let mut anims = std::mem::take(&mut self.anims);
@@ -617,13 +638,15 @@ impl<'a> Ctx<'a> {
         if !scope.master {
             self.spids.insert(raw.spid, s.id);
         }
+        s.click = raw.click.as_ref().and_then(|l| self.targets.resolve(l));
+        s.hover = raw.hover.as_ref().and_then(|l| self.targets.resolve(l));
         if !scope.master
             && let Some(data) = raw.anim
             && let Some(a) = crate::anim97::read(data, s.id, &scope.scheme)
         {
             self.anims.push(a);
             self.animated += 1;
-        } else if !scope.master && self.targets.contains(&raw.spid) {
+        } else if !scope.master && self.anim_targets.contains(&raw.spid) {
             self.animated += 1;
         }
         if raw.is_group {
@@ -941,6 +964,22 @@ impl<'a> Ctx<'a> {
         // run, break and field made text with many runs quadratic: 1M one-character runs, about 10 MB
         // of file, took minutes.
         let run_at = |starts: &[usize], i: usize| starts.partition_point(|&s| s <= i).checked_sub(1);
+        // Linked ranges, resolved once; their ends split runs too.
+        let links: Vec<(usize, usize, bool, craft_pptx::text::Hyperlink)> =
+            block.links.iter().filter_map(|(st, en, hover, l)| Some((*st as usize, *en as usize, *hover, self.targets.resolve(l)?))).collect();
+        let mut bounds: Vec<usize> = links.iter().flat_map(|l| [l.0, l.1]).chain(char_starts.iter().copied()).collect();
+        bounds.sort_unstable();
+        bounds.dedup();
+        // By kind and start, so each run's lookup is a binary search.
+        let by_kind = |hover: bool| {
+            let mut v: Vec<&(usize, usize, bool, craft_pptx::text::Hyperlink)> = links.iter().filter(|l| l.2 == hover).collect();
+            v.sort_by_key(|l| l.0);
+            v
+        };
+        let (clicks, hovers) = (by_kind(false), by_kind(true));
+        let link_at = |i: usize, v: &[&(usize, usize, bool, craft_pptx::text::Hyperlink)]| {
+            v.partition_point(|l| l.0 <= i).checked_sub(1).and_then(|k| v.get(k)).filter(|l| i < l.1).map(|l| l.3.clone())
+        };
         let mut out = vec![];
         let mut start = 0usize;
         loop {
@@ -984,7 +1023,9 @@ impl<'a> Ctx<'a> {
             }
             let mut i = start;
             while i < end {
-                let props = self.run_props(&cf_at(i), &scope.scheme);
+                let mut props = self.run_props(&cf_at(i), &scope.scheme);
+                props.link = link_at(i, &clicks);
+                props.hover = link_at(i, &hovers);
                 let c = chars.get(i).copied().unwrap_or(0);
                 if let Some(k) = fields.get(&i) {
                     let field = match k {
@@ -1005,7 +1046,7 @@ impl<'a> Ctx<'a> {
                     continue;
                 }
                 // A text run: up to the next format change, field, break or the paragraph's end.
-                let next_change = char_starts.get(char_starts.partition_point(|&s| s <= i)).copied().unwrap_or(end).min(end);
+                let next_change = bounds.get(bounds.partition_point(|&s| s <= i)).copied().unwrap_or(end).min(end);
                 let mut j = i;
                 while j < next_change && !fields.contains_key(&j) && chars.get(j) != Some(&0x0B) {
                     j += 1;
