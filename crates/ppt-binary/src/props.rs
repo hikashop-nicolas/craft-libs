@@ -354,10 +354,14 @@ fn user_defined(links: &[(String, String)], id: [u8; 16]) -> Vec<(u32, Vec<u8>)>
     ]
 }
 
+/// What `doc_summary_for_tests` finds.
+#[cfg(test)]
+pub(crate) type DocSummary = (Vec<(String, String)>, Option<u32>, Option<u32>, bool);
+
 /// The `_PID_HLINKS` list (target, location), the slide and hidden-slide counts and whether a
 /// `_PID_GUID` comes first, of a DocumentSummaryInformation stream, for the writer's tests.
 #[cfg(test)]
-pub(crate) fn doc_summary_for_tests(b: &[u8]) -> (Vec<(String, String)>, Option<u32>, Option<u32>, bool) {
+pub(crate) fn doc_summary_for_tests(b: &[u8]) -> DocSummary {
     let all = sets(b);
     let int = |id| all.iter().find(|(f, _)| *f == DOC_SUMMARY)?.1.value(id).and_then(|v| u32_at(v, 4));
     let mut links = Vec::new();
