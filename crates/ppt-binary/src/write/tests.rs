@@ -1511,3 +1511,19 @@ fn effect_sounds_are_written_to_the_sound_collection_and_read_back() {
     assert_eq!(a[0].sound, back.slides[0].transition.as_ref().unwrap().sound);
     assert_eq!(back.media(a[0].sound.unwrap()).unwrap().data, p.media(chime).unwrap().data);
 }
+
+/// An animation of a paragraph the text no longer has is named for what it is, not as a target
+/// the file can't hold.
+#[test]
+fn animations_of_paragraphs_edited_away_are_named() {
+    use craft_pptx::{AnimClass as C, AnimStart as St};
+    let mut p = deck();
+    let s = Arc::make_mut(&mut p.slides[0]);
+    let paragraphs = find(s, |sh| sh.id == ShapeId(1002)).text.as_ref().unwrap().paragraphs.len() as u32;
+    let gone = craft_pptx::Animation { paragraph: Some(paragraphs + 3), ..anim(1002, C::Entrance, "fade", "", St::OnClick) };
+    s.animations = vec![anim(1001, C::Entrance, "fly", "l", St::OnClick), gone];
+    let (bytes, lost) = crate::export_report(&p).unwrap();
+    assert!(lost.iter().any(|l| l.contains("paragraphs the text no longer has")), "{lost:?}");
+    assert!(!lost.iter().any(|l| l.contains("parts of a shape")), "{lost:?}");
+    assert!(read(&bytes).slides[0].animations.iter().any(|a| a.effect == "fly"), "the rest is kept");
+}

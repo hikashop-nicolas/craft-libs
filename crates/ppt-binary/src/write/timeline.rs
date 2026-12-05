@@ -46,6 +46,8 @@ pub(crate) struct Timeline {
     pub builds: Option<Vec<u8>>,
     /// Whether a behaviour lost a target the records can't name.
     pub untargeted: bool,
+    /// Whether a behaviour lost a paragraph its shape's text no longer has.
+    pub unparagraphed: bool,
 }
 
 /// The `ExtTimeNodeContainer` and `BuildListContainer` for `p:timing` markup, `None` when it
@@ -53,13 +55,13 @@ pub(crate) struct Timeline {
 pub(crate) fn records(markup: &str, slide: &Slide) -> Option<Timeline> {
     let timing = craft_xml::parse(markup.as_bytes()).ok()?;
     let root = timing.child(Local("tnLst"))?.elements().next()?;
-    let mut w = Records { slide, nodes: 0, untargeted: Default::default() };
+    let mut w = Records { slide, nodes: 0, untargeted: Default::default(), unparagraphed: Default::default() };
     let tree = w.node(root, 0)?;
     let builds = timing.child(Local("bldLst")).map(|l| {
         let kids: Vec<Vec<u8>> = l.children(Local("bldP")).map(para_build).collect();
         container(BUILD_LIST, 0, &kids)
     });
-    Some(Timeline { tree, builds: builds.filter(|b| b.len() > 8), untargeted: w.untargeted.get() })
+    Some(Timeline { tree, builds: builds.filter(|b| b.len() > 8), untargeted: w.untargeted.get(), unparagraphed: w.unparagraphed.get() })
 }
 
 /// A `p:bldP` as a `ParaBuildContainer`.
@@ -115,6 +117,8 @@ struct Records<'s, 'a> {
     nodes: usize,
     /// Set when a target was left out.
     untargeted: std::cell::Cell<bool>,
+    /// Set when a paragraph target was left out because the text has no such paragraph.
+    unparagraphed: std::cell::Cell<bool>,
 }
 
 impl Records<'_, '_> {
@@ -229,10 +233,13 @@ impl Records<'_, '_> {
 
     /// A `p:tgtEl` as a `ClientVisualElementContainer`; `None` for targets the records can't name.
     fn target(&self, t: &El) -> Option<Vec<u8>> {
+        let had = self.unparagraphed.replace(false);
         let r = self.visual(t);
-        if r.is_none() {
+        let missing = self.unparagraphed.get();
+        if r.is_none() && !missing {
             self.untargeted.set(true);
         }
+        self.unparagraphed.set(had || missing);
         r
     }
 
@@ -251,7 +258,10 @@ impl Records<'_, '_> {
         let (ty, st, en) = if let Some(tx) = sp.child(Local("txEl")) {
             if let Some(r) = tx.child(Local("pRg")) {
                 let range = |n: &str| r.attr_u32(n).map(|v| v as usize);
-                let (st, en) = (self.slide.paragraphs)(spid, range("st")?, range("end")?)?;
+                let Some((st, en)) = (self.slide.paragraphs)(spid, range("st")?, range("end")?) else {
+                    self.unparagraphed.set(true);
+                    return None;
+                };
                 (2, st, en)
             } else {
                 let r = tx.child(Local("charRg"))?;

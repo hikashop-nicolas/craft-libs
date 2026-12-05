@@ -525,6 +525,9 @@ impl Writer<'_> {
             self.lose("animations");
             return vec![];
         };
+        if t.unparagraphed {
+            self.lose("animations of paragraphs the text no longer has");
+        }
         if t.untargeted {
             self.lose("animations of parts of a shape other than its text");
         }
