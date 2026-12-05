@@ -26,15 +26,16 @@ assert!(craft_ppt_binary::import(b"not a .ppt", &craft_pptx::Plain).is_err());
   (PowerPoint 97's effects, speed, advancing on a click or after a time).
 - `export(&presentation)` writes a `.ppt` file, and `export_report` also names what the file
   couldn't keep (once each): transitions with no PowerPoint 97 effect, transition sounds,
-  animations, turned or flipped tables (written upright), table styles, charts, audio and
-  video, ink, links and click actions, freeform geometry (written as its box), shapes on
-  layouts, and pictures in formats the file can't hold (GIF, WebP, SVG). The file is written
-  as one edit: masters with their colour
-  scheme, text styles, background and shapes; slides with their shapes, groups, rotation and
-  flips, fills (solid, gradient, picture), lines, shadows, pictures (PNG, JPEG, TIFF, BMP, EMF
-  and WMF), tables (cells and borders as a table group), placeholders, and text with its
-  formatting written out; notes pages, hidden slides and
-  transitions.
+  animations, turned or flipped tables (written upright), table styles, charts, audio and video,
+  ink, links and click actions, freeform geometry (written as its box), preset shapes with no
+  PowerPoint 97 shape type (written as rectangles), shapes on layouts, and pictures in formats the
+  file can't hold (GIF, WebP, SVG). The file is written as one edit: masters with their colour
+  scheme, text styles, background and shapes; slides with their shapes, groups, rotation and flips,
+  fills (solid, gradient, picture), lines, shadows, pictures (PNG, JPEG, TIFF, BMP, EMF and WMF),
+  tables (cells and borders as a table group), placeholders, and text with its formatting written
+  out; notes pages, hidden slides and transitions. `writable_transition(kind, option)` and
+  `writable_preset(name)` tell an app beforehand whether a transition or a preset shape will be
+  kept.
 - Damaged files read as far as they can: a broken edit chain falls back to a scan of the edits,
   and unknown or damaged records are skipped. Sizes, counts, nesting and picture decoding are
   bounded.

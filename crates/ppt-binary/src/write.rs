@@ -32,6 +32,11 @@ pub enum WriteError {
     Cfb(String),
 }
 
+/// Whether a preset shape keeps its geometry in a .ppt file: the shape types PowerPoint 97 has.
+pub fn writable_preset(name: &str) -> bool {
+    draw::preset_type(name).is_some()
+}
+
 /// Write `p` as a `.ppt` file.
 pub fn export(p: &Presentation) -> Result<Vec<u8>, WriteError> {
     export_report(p).map(|(b, _)| b)

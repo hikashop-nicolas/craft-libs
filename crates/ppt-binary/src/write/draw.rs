@@ -352,7 +352,10 @@ impl<'p> Drawing<'p> {
             TEXT_BOX
         } else {
             match &sh.geom {
-                Geom::Preset { name, .. } => preset_type(name).unwrap_or(RECT),
+                Geom::Preset { name, .. } => preset_type(name).unwrap_or_else(|| {
+                    w.lose("shapes with no PowerPoint 97 form (written as rectangles)");
+                    RECT
+                }),
                 Geom::Custom { .. } => {
                     w.lose("freeform shapes (written as their bounding box)");
                     RECT
@@ -687,7 +690,7 @@ impl<'p> Drawing<'p> {
 }
 
 /// The OfficeArt shape type of a preset geometry.
-fn preset_type(name: &str) -> Option<u16> {
+pub(super) fn preset_type(name: &str) -> Option<u16> {
     (0..=202u16).find(|&t| crate::geom::preset_name(t) == Some(name))
 }
 

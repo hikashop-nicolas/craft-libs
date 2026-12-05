@@ -171,10 +171,16 @@ fn what_the_file_cannot_hold_is_named() {
         zoom_return: None,
     });
     s.shapes.push(button);
+    let mut gear = shape(1022, [40.0, 20.0, 10.0, 10.0]);
+    gear.geom = craft_pptx::Geom::Preset { name: "gear6".into(), adj: vec![] };
+    s.shapes.push(gear);
     let written = s.shapes.len();
     let (bytes, lost) = crate::export_report(&p).unwrap();
     assert!(lost.iter().any(|l| l.contains("ink")), "{lost:?}");
     assert!(lost.iter().any(|l| l.contains("links")), "{lost:?}");
+    // A preset PowerPoint 97 has no shape type for is named, and the check says so beforehand.
+    assert!(lost.iter().any(|l| l.contains("rectangles")), "{lost:?}");
+    assert!(!crate::writable_preset("gear6") && crate::writable_preset("rightArrow"));
     let back = read(&bytes);
     assert!(back.slides[0].shapes.len() < written);
     let (_, clean) = crate::export_report(&deck()).unwrap();
