@@ -37,6 +37,8 @@ pub mod prop {
     pub const FILL_BLIP: u16 = 0x0186;
     pub const FILL_ANGLE: u16 = 0x018B;
     pub const FILL_FOCUS: u16 = 0x018C;
+    pub const FILL_SHADE_COLORS: u16 = 0x0197;
+    pub const FILL_SHADE_TYPE: u16 = 0x019C;
     pub const FILL_BOOLS: u16 = 0x01BF;
     pub const LINE_COLOR: u16 = 0x01C0;
     pub const LINE_OPACITY: u16 = 0x01C1;
@@ -224,6 +226,10 @@ pub struct RawShape<'a> {
     /// The action on click and on mouse over, from the client data.
     pub click: Option<crate::link::Info>,
     pub hover: Option<crate::link::Info>,
+    /// The `StyleTextProp9Atom` in the client data's `___PPT9` tag: the text's numbering.
+    pub style9: Option<Vec<crate::text::Pf9>>,
+    /// The body of its PowerPoint 97 `AnimationInfoAtom`.
+    pub anim: Option<&'a [u8]>,
 }
 
 /// The top-level shapes and the background shape of a `DrawingContainer`.
@@ -292,6 +298,8 @@ fn shape<'a>(sp: &Rec<'a>) -> RawShape<'a> {
         text: None,
         click: None,
         hover: None,
+        style9: None,
+        anim: None,
     };
     // Tables in specificity order: primary (the last one first), then secondary and tertiary.
     let mut primary: Vec<Rec> = vec![];
@@ -344,6 +352,12 @@ fn shape<'a>(sp: &Rec<'a>) -> RawShape<'a> {
                         *slot = crate::link::read(&info);
                     }
                 }
+                s.style9 = r
+                    .child(rt::PROG_TAGS)
+                    .and_then(|t| crate::doc::ppt9_data(&t))
+                    .and_then(|d| crate::record::Records::new(d).find(|x| x.kind == rt::STYLE_TEXT_PROP9))
+                    .map(|x| crate::text::read_style9(x.data));
+                s.anim = r.child(rt::ANIMATION_INFO).and_then(|a| a.child(rt::ANIMATION_INFO_ATOM)).map(|a| a.data);
             }
             rt::CLIENT_TEXTBOX => s.text = Some(r),
             _ => {}

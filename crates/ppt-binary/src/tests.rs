@@ -550,6 +550,8 @@ fn a_notes_pages_outline_text_goes_to_one_slide() {
 /// Text with very many formatting runs is laid into runs in about linear time. Each lookup used to
 /// scan the run starts from the beginning, so the cost grew with runs²: in a debug build these 640k
 /// one-character runs (about 6 MB of file) took 75 s that way, and take about 2 s with binary search.
+/// The presentation's text makes at most [`crate::text::MAX_TEXT_ITEMS`] paragraphs and runs
+/// together (each is kilobytes in memory), so the runs past that are left out.
 #[test]
 fn many_character_runs_are_not_quadratic() {
     const N: usize = 640_000;
@@ -573,8 +575,26 @@ fn many_character_runs_are_not_quadratic() {
     let t = std::time::Instant::now();
     let p = import(&bytes).unwrap();
     assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
-    let runs = &p.slides[0].shapes[0].text.as_ref().unwrap().paragraphs[0].runs;
-    assert_eq!(runs.iter().filter(|r| r.kind == RunKind::Break).count(), N / 2);
+    let paragraphs = &p.slides[0].shapes[0].text.as_ref().unwrap().paragraphs;
+    // One paragraph, and runs (letters and line breaks) up to the budget.
+    assert_eq!((paragraphs.len(), paragraphs[0].runs.len()), (1, crate::text::MAX_TEXT_ITEMS - 1));
+    assert!(paragraphs[0].runs.iter().any(|r| r.kind == RunKind::Break));
+}
+
+/// A presentation's text makes at most [`crate::text::MAX_TEXT_ITEMS`] paragraphs and runs
+/// together, across all its shapes (each is kilobytes in memory, from a character or two of file):
+/// a text of 40,000 one-letter paragraphs stops there, and a later shape's text gets nothing.
+#[test]
+fn text_makes_a_bounded_number_of_paragraphs_and_runs() {
+    let box_of = |id: u32, text: &str| container(rt::SP_CONTAINER, 0, &[fsp(202, id, 0xA00), anchor(0, 0, 1000, 1000), text_box(4, text, &[])]);
+    let many = "a\r".repeat(40_000);
+    let slide = container(rt::SLIDE, 0, &[slide_atom(1, MASTER_ID, 0x7), drawing(None, &[box_of(2060, &many), box_of(2061, "after")])]);
+    let (cu, doc, pics) = streams_of(0xE391_C05F, 1, slide, None);
+    let p = import(&build(&[("Current User", &cu), ("PowerPoint Document", &doc), ("Pictures", &pics)])).unwrap();
+    let texts: Vec<_> = p.slides[0].shapes.iter().filter_map(|s| s.text.as_ref()).collect();
+    let items: usize = texts.iter().flat_map(|t| &t.paragraphs).map(|para| 1 + para.runs.len()).sum();
+    assert_eq!(items, crate::text::MAX_TEXT_ITEMS);
+    assert!(!texts.iter().any(|t| t.text() == "after"), "the budget is the presentation's, not each shape's");
 }
 
 /// A slide naming a master that doesn't exist falls back to the first main master, every time. The
@@ -1148,6 +1168,40 @@ fn a_slides_own_footer_wins_over_the_documents() {
     assert_eq!(p.header_footer.footer_text, "Every slide");
 }
 
+/// A footer's text counts against the presentation's text budget too: it becomes a paragraph per
+/// line, on every slide that shows it. The lines past the budget are never made: the footer
+/// doesn't keep room for them either.
+#[test]
+fn footer_text_counts_against_the_text_budget() {
+    let many = "a\r".repeat(100_000);
+    let slide = container(rt::SLIDE, 0, &[slide_atom(1, MASTER_ID, 0x7), drawing(None, &[]), footer_record(0, &many)]);
+    let p = open_streams(streams_with_document(0xE391_C05F, 1, master(), slide, None, &[], &[]));
+    let footer = p.slides[0].shapes.iter().find(|s| s.ph_type() == Some(PhType::Footer)).expect("a footer");
+    let paragraphs = &footer.text.as_ref().unwrap().paragraphs;
+    let items: usize = paragraphs.iter().map(|para| 1 + para.runs.len()).sum();
+    assert!(items > 0 && items <= crate::text::MAX_TEXT_ITEMS, "{items} paragraphs and runs");
+    assert!(paragraphs.capacity() <= crate::text::MAX_TEXT_ITEMS, "room for {} paragraphs", paragraphs.capacity());
+}
+
+/// A slide number with room in the text budget for its paragraph but not its field is left out,
+/// not added as an empty placeholder.
+#[test]
+fn a_slide_number_the_budget_cannot_fit_is_left_out() {
+    // 32,767 one-letter lines and a last empty one: one item short of the budget.
+    let footer = "a\r".repeat(crate::text::MAX_TEXT_ITEMS / 2 - 1);
+    let flags: u16 = 0x20 | 0x08;
+    let hf = container(
+        rt::HEADERS_FOOTERS,
+        0,
+        &[atom(rt::HEADERS_FOOTERS_ATOM, 0, &[&0u16.to_le_bytes()[..], &flags.to_le_bytes()].concat()), atom(rt::CSTRING, 2, &utf16(&footer))],
+    );
+    let slide = container(rt::SLIDE, 0, &[slide_atom(1, MASTER_ID, 0x7), drawing(None, &[]), hf]);
+    let p = open_streams(streams_with_document(0xE391_C05F, 1, master(), slide, None, &[], &[]));
+    let shapes = &p.slides[0].shapes;
+    assert!(shapes.iter().any(|s| s.ph_type() == Some(PhType::Footer)), "the footer fits");
+    assert!(!shapes.iter().any(|s| s.ph_type() == Some(PhType::SlideNum)), "a slide number with no field");
+}
+
 /// A text box that points at an outline block keeps its own `TextRulerAtom`: the margin it sets
 /// (one inch at level 1) wins over the block's. It used to be dropped with the reference.
 #[test]
@@ -1500,4 +1554,112 @@ fn a_long_show_or_program_name_copies_no_more_than_the_budget() {
         assert!(names.iter().sum::<usize>() <= crate::link::MAX_LINK_TARGET_BYTES);
         assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<String>(), text, "every run keeps its text");
     }
+}
+
+/// A rectangle with a PowerPoint 97 animation: effect, direction, build type, order and whether
+/// it starts by itself after `delay` ms.
+fn animated(spid: u32, effect: u8, dir: u8, build: u8, order: i16, automatic: bool, delay: i32) -> Vec<u8> {
+    let mut body = vec![0u8; 28];
+    body[4] = if automatic { 0x4 } else { 0 };
+    body[12..16].copy_from_slice(&delay.to_le_bytes());
+    body[16..18].copy_from_slice(&order.to_le_bytes());
+    (body[20], body[21], body[22]) = (build, effect, dir);
+    let info = container(rt::ANIMATION_INFO, 0, &[atom(rt::ANIMATION_INFO_ATOM, 0, &body)]);
+    container(rt::SP_CONTAINER, 0, &[fsp(1, spid, 0xA00), anchor(400, 500, 1500, 1200), container(rt::CLIENT_DATA, 0, &[info])])
+}
+
+#[test]
+fn powerpoint_97_animations_read_in_build_order() {
+    // Flown in from the bottom by itself, second; wiped in from the left on a click, first; and a
+    // shape whose atom says it isn't built.
+    let shapes = [animated(2049, 12, 3, 1, 2, true, 500), animated(2050, 10, 2, 1, 1, false, 0), animated(2051, 12, 3, 0, 3, false, 0)];
+    let slide = container(rt::SLIDE, 0, &[slide_atom(1, MASTER_ID, 0x7), drawing(None, &shapes)]);
+    let (cu, doc, pics) = streams_of(0xE391_C05F, 1, slide, None);
+    let p = import(&build(&[("Current User", &cu), ("PowerPoint Document", &doc), ("Pictures", &pics)])).unwrap();
+    let s = &p.slides[0];
+    let id_of = |i: usize| s.shapes[i].id;
+    let anims = &s.animations;
+    assert_eq!(anims.iter().map(|a| a.shape).collect::<Vec<_>>(), vec![id_of(1), id_of(0)]);
+    let (wipe, fly) = (&anims[0], &anims[1]);
+    assert_eq!((wipe.effect.as_str(), wipe.option.as_str(), wipe.start), ("wipe", "l", craft_pptx::AnimStart::OnClick));
+    assert_eq!((fly.effect.as_str(), fly.option.as_str(), fly.start), ("fly", "b", craft_pptx::AnimStart::AfterPrevious));
+    assert!(fly.delay_ms > wipe.delay_ms);
+}
+
+#[test]
+fn an_animation_following_the_master_comes_after_the_last_ordered_one() {
+    let shapes = [animated(2049, 10, 2, 1, -2, false, 0), animated(2050, 10, 2, 1, i16::MAX, false, 0)];
+    let slide = container(rt::SLIDE, 0, &[slide_atom(1, MASTER_ID, 0x7), drawing(None, &shapes)]);
+    let (cu, doc, pics) = streams_of(0xE391_C05F, 1, slide, None);
+    let p = import(&build(&[("Current User", &cu), ("PowerPoint Document", &doc), ("Pictures", &pics)])).unwrap();
+    let s = &p.slides[0];
+    assert_eq!(s.animations.iter().map(|a| a.shape).collect::<Vec<_>>(), vec![s.shapes[1].id, s.shapes[0].id]);
+}
+
+/// A PowerPoint 2002 time node ([MS-PPT] `ExtTimeNodeContainer`): its type (None for parallel),
+/// duration, integer properties by id, then its other records.
+fn time_node(ty: Option<u32>, dur: Option<i32>, props: &[(u16, i32)], rest: &[Vec<u8>]) -> Vec<u8> {
+    let mut a = vec![0u8; 32];
+    let mut flags = 0u32;
+    if let Some(t) = ty {
+        a[8..12].copy_from_slice(&t.to_le_bytes());
+        flags |= 0x8;
+    }
+    if let Some(d) = dur {
+        a[24..28].copy_from_slice(&d.to_le_bytes());
+        flags |= 0x10;
+    }
+    a[28..32].copy_from_slice(&flags.to_le_bytes());
+    let mut kids = vec![atom(0xF127, 0, &a)];
+    if !props.is_empty() {
+        let vars: Vec<Vec<u8>> = props.iter().map(|&(id, v)| atom(0xF142, id, &[&[1u8][..], &v.to_le_bytes()].concat())).collect();
+        kids.push(container(0xF13D, 0, &vars));
+    }
+    kids.extend_from_slice(rest);
+    container(0xF144, 1, &kids)
+}
+
+/// A begin condition: after `delay` ms, or on a click (`None`).
+fn begin(delay: Option<i32>) -> Vec<u8> {
+    let mut c = vec![0u8; 16];
+    c[12..16].copy_from_slice(&delay.unwrap_or(-1).to_le_bytes());
+    container(0xF125, 1, &[atom(0xF128, 0, &c)])
+}
+
+/// A behaviour node of `kind` (its container and atom record types) on shape `spid`.
+fn behaviour(kind: (u16, u16), body: &[u8], spid: u32, dur: i32) -> Vec<u8> {
+    let mut target = vec![0u8; 20];
+    target[8..12].copy_from_slice(&spid.to_le_bytes());
+    let common = container(0xF12A, 0, &[atom(0xF133, 0, &[0u8; 16]), container(0xF13C, 0, &[atom(0x2AFB, 0, &target)])]);
+    time_node(Some(3), Some(dur), &[], &[container(kind.0, 0, &[atom(kind.1, 0, body), common])])
+}
+
+#[test]
+fn powerpoint_2002_animations_read_from_the_time_nodes() {
+    // A click spins the first shape a full turn, then the second fades out after it, 250 ms
+    // later; the first shape's PowerPoint 97 build (a wipe) is what older versions play instead.
+    let mut rot = vec![0u8; 20];
+    rot[0] = 0x1;
+    rot[4..8].copy_from_slice(&360f32.to_bits().to_le_bytes());
+    let spin = time_node(None, None, &[(0xB, 3), (0x9, 8), (0x14, 1), (0x13, 0)], &[begin(Some(0)), behaviour((0xF12F, 0xF138), &rot, 2049, 2000)]);
+    let fade =
+        time_node(None, None, &[(0xB, 2), (0x9, 10), (0x14, 3), (0x13, 1)], &[begin(Some(250)), behaviour((0xF12D, 0xF136), &[0u8; 12], 2050, 750)]);
+    let click = time_node(None, None, &[], &[begin(None), time_node(None, None, &[], &[begin(Some(0)), spin, fade])]);
+    let main = time_node(Some(1), Some(-1), &[(0x14, 4)], &[click]);
+    let root = time_node(None, Some(-1), &[(0x14, 9)], &[main]);
+    let name: Vec<u8> = "___PPT10".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let tags = container(rt::PROG_TAGS, 0, &[container(rt::PROG_BINARY_TAG, 0, &[atom(rt::CSTRING, 0, &name), atom(rt::BINARY_TAG_DATA, 0, &root)])]);
+    let shapes = [animated(2049, 10, 2, 1, 1, false, 0), animated(2050, 10, 2, 0, 0, false, 0)];
+    let slide = container(rt::SLIDE, 0, &[slide_atom(1, MASTER_ID, 0x7), drawing(None, &shapes), tags]);
+    let (cu, doc, pics) = streams_of(0xE391_C05F, 1, slide, None);
+    let p = import(&build(&[("Current User", &cu), ("PowerPoint Document", &doc), ("Pictures", &pics)])).unwrap();
+    let s = &p.slides[0];
+    let anims = &s.animations;
+    assert_eq!(anims.iter().map(|a| a.shape).collect::<Vec<_>>(), vec![s.shapes[0].id, s.shapes[1].id]);
+    let (spin, fade) = (&anims[0], &anims[1]);
+    assert_eq!((spin.class, spin.effect.as_str(), spin.start), (craft_pptx::AnimClass::Emphasis, "spin", craft_pptx::AnimStart::OnClick));
+    assert!(spin.amount.is_some_and(|a| a > 0.0));
+    assert_eq!((fade.class, fade.effect.as_str(), fade.start), (craft_pptx::AnimClass::Exit, "fadeOut", craft_pptx::AnimStart::AfterPrevious));
+    assert!(fade.delay_ms > spin.delay_ms);
+    assert!(fade.duration_ms < spin.duration_ms);
 }

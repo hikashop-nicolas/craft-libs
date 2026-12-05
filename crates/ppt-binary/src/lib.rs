@@ -5,14 +5,14 @@
 //! [`import`] reads a presentation leniently into a [`craft_pptx::Presentation`]: unknown records
 //! are skipped, damaged ones are left out, and every size, count and depth is bounded. The caller's
 //! [`Defaults`] supply each master's layouts and placeholders, which the file's masters then
-//! place and style. There is no `.ppt` writer.
+//! place and style. [`export`] writes a presentation back as a PowerPoint 97-2003 file.
 //!
 //! PowerPoint 95 files (a different record framing, learned from files PowerPoint 95 wrote) read
 //! as far as their slide size, masters with their colour schemes, backgrounds, placeholder boxes
 //! and text styles, and slides with their order, master, layout type, background, placeholders
-//! and text boxes with formatted, anchored text, and shapes and lines with their fill, line and
-//! shadow; their pictures and notes are not read yet. Older formats aren't read: a compound file
-//! in neither framing is refused as too old when its current user record has neither of
+//! and text boxes with formatted, anchored text, shapes and lines with their fill, line and
+//! shadow, freeforms, groups and pictures, and their notes. Older formats aren't read: a compound
+//! file in neither framing is refused as too old when its current user record has neither of
 //! [MS-PPT]'s tokens and it has no edit record, and a file that isn't a compound file is not a
 //! presentation.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -22,6 +22,8 @@
 #[doc = include_str!("../README.md")]
 struct ReadmeExamples;
 
+mod anim10;
+mod anim97;
 mod blip;
 mod convert;
 mod doc;
@@ -30,10 +32,15 @@ mod geom;
 mod link;
 mod ppt95;
 mod record;
+mod table;
 mod text;
+mod transition;
+mod write;
 
 use craft_cfb::{CompoundFile, Error as CfbError};
 use craft_pptx::{Defaults, Presentation};
+pub use transition::writable_transition;
+pub use write::{WriteError, export, export_report, writable_preset};
 
 /// Name of the stream holding the presentation.
 const DOCUMENT_STREAM: &str = "PowerPoint Document";
