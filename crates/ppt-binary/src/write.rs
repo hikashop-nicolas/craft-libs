@@ -311,13 +311,6 @@ impl Writer<'_> {
         if m.layouts.iter().any(|l| l.shapes.iter().any(|s| s.ph.is_none())) {
             self.lose("shapes on slide layouts");
         }
-        // Slides take their placeholders' places from the master: a layout's own is not kept.
-        let moved = |s: &craft_pptx::Shape| {
-            s.xfrm.is_some() && s.ph.as_ref().is_some_and(|ph| craft_pptx::placeholder::master_ph(m, ph.kind).is_some_and(|mp| mp.xfrm != s.xfrm))
-        };
-        if m.layouts.iter().any(|l| l.shapes.iter().any(moved)) {
-            self.lose("placeholder positions set on slide layouts");
-        }
         let drawing = d.finish(self, m.background.as_ref());
         let colors = m.scheme();
         let mut cx = TextCtx { fonts: &mut self.fonts, links: &mut self.links, scheme: &colors, theme: &m.theme.fonts, lost: vec![] };
