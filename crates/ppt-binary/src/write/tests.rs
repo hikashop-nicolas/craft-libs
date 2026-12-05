@@ -523,6 +523,79 @@ fn table_cells_and_borders_that_do_not_fit_the_grid_stay_a_group() {
         .expect("a table");
     let shows = |c: &craft_pptx::table::Cell| c.borders[2].as_ref().is_some_and(|l| !matches!(l.fill, Some(Fill::None) | None));
     assert!(shows(&t.rows[0].cells[0]) && !shows(&t.rows[0].cells[1]), "{:?}", t.rows[0].cells);
+    // Inside the table, a merged cell's side in two colours is its neighbours' two borders.
+    let mut kids = cells.to_vec();
+    kids.extend([border(40.0, 0.0, 0.0, 20.0, 200), border(40.0, 20.0, 0.0, 20.0, 100)]);
+    let t = crate::table::from_shapes(&kids, None).expect("a table");
+    let red = |c: &craft_pptx::table::Cell, k: usize| c.borders[k].as_ref().and_then(|l| l.fill.clone());
+    assert_eq!(red(&t.rows[0].cells[1], 0), Some(Fill::solid(ColorRef::rgb(Rgba::rgb(200, 0, 0)))));
+    assert_eq!(red(&t.rows[1].cells[1], 0), Some(Fill::solid(ColorRef::rgb(Rgba::rgb(100, 0, 0)))));
+    // A hidden cell or a turned line can't be kept in a table.
+    let mut hidden = cells.to_vec();
+    hidden[1].hidden = true;
+    assert!(crate::table::from_shapes(&hidden, None).is_none());
+    let mut turned = cells.to_vec();
+    turned.push(Shape { xfrm: Some(Xfrm { rot: 90.0, ..Xfrm::new(0.0, 0.0, 40.0, 0.0) }), ..border(0.0, 0.0, 40.0, 0.0, 200) });
+    assert!(crate::table::from_shapes(&turned, None).is_none());
+    // A cell shape's own outline is its borders.
+    let mut outlined = cells.to_vec();
+    outlined[1].line = Some(Line::solid(ColorRef::rgb(Rgba::rgb(0, 0, 200)), 1.0));
+    let t = crate::table::from_shapes(&outlined, None).expect("a table");
+    assert!((0..4).all(|k| shows_side(&t.rows[0].cells[1], k)), "{:?}", t.rows[0].cells[1].borders);
+    assert!(shows_side(&t.rows[0].cells[0], 1) || shows_side(&t.rows[0].cells[1], 0));
+    // Stored row heights that would drop a cell edge give way to the cells' own rows.
+    let rows = [at(0.0, 0.0, 10.0, 1.0, "a"), at(0.0, 1.0, 10.0, 0.75, "b"), at(0.0, 1.75, 10.0, 1.25, "c")];
+    assert_eq!(crate::table::from_shapes(&rows, Some(&[1.375, 1.625])).map(|t| t.n_rows()), Some(3));
+}
+
+fn shows_side(c: &craft_pptx::table::Cell, k: usize) -> bool {
+    c.borders[k].as_ref().is_some_and(|l| !matches!(l.fill, Some(Fill::None) | None))
+}
+
+#[test]
+fn tables_in_scaled_or_deep_groups_and_split_merged_borders_read_back() {
+    let mut t = table();
+    // Beside the tall first column, the two right cells' left borders differ.
+    t.rows[0].cells[0].row_span = 2;
+    t.rows[1].cells[0] = craft_pptx::table::Cell { v_merge: true, ..craft_pptx::table::Cell::new("") };
+    let c = |r| Line::solid(ColorRef::rgb(Rgba::rgb(r, 0, 0)), 1.0);
+    t.rows[0].cells[1].borders[0] = Some(c(200));
+    t.rows[1].cells[1].borders[0] = Some(c(100));
+    let mut p = deck();
+    let s = Arc::make_mut(&mut p.slides[1]);
+    let mut sh = shape(1030, [100.0, 100.0, 360.0, 150.0]);
+    sh.kind = ShapeKind::Table(t.clone());
+    s.shapes.push(sh);
+    let back = read(&crate::export(&p).unwrap());
+    let ShapeKind::Table(got) = &find(&back.slides[1], |sh| matches!(sh.kind, ShapeKind::Table(_))).kind else { panic!("not a table") };
+    let left = |r: usize| got.rows[r].cells[1].borders[0].as_ref().and_then(|l| l.fill.clone());
+    assert_eq!((left(0), left(1)), (c(200).fill, c(100).fill));
+    // A half-point column inside a group drawn at half size is still a column.
+    let mut thin = craft_pptx::Table::new(2, 2, 100.5, 75.0);
+    thin.style = "none".into();
+    thin.cols = vec![0.5, 100.0];
+    let mut tsh = shape(1031, [0.0, 0.0, 100.5, 150.0]);
+    tsh.kind = ShapeKind::Table(thin);
+    let mut group = shape(1032, [100.0, 300.0, 50.25, 150.0]);
+    group.kind = ShapeKind::Group { children: vec![tsh], child: Xfrm::new(0.0, 0.0, 100.5, 150.0) };
+    let mut p = deck();
+    Arc::make_mut(&mut p.slides[1]).shapes.push(group.clone());
+    let back = read(&crate::export(&p).unwrap());
+    let g = find(&back.slides[1], |sh| sh.name == "Shape 1032");
+    let ShapeKind::Group { children, .. } = &g.kind else { panic!("not a group") };
+    assert!(matches!(children[0].kind, ShapeKind::Table(_)), "{:?}", children[0].kind);
+    // A table 32 groups down is named, as a group there is.
+    let mut deep = shape(1033, [0.0, 0.0, 100.0, 100.0]);
+    deep.kind = ShapeKind::Table(table());
+    for _ in 0..32 {
+        let mut g = shape(1034, [0.0, 0.0, 100.0, 100.0]);
+        g.kind = ShapeKind::Group { children: vec![deep], child: Xfrm::new(0.0, 0.0, 100.0, 100.0) };
+        deep = g;
+    }
+    let mut p = deck();
+    Arc::make_mut(&mut p.slides[1]).shapes.push(deep);
+    let (_, lost) = crate::export_report(&p).unwrap();
+    assert!(lost.iter().any(|l| l.contains("32 deep")), "{lost:?}");
 }
 
 #[test]
@@ -592,13 +665,17 @@ fn slide_comments_read_back_and_what_the_file_cannot_hold_is_named() {
         ..Default::default()
     };
     let mut first = comment("Ann", "Check this\nand that");
-    first.replies.push(comment("Bob", "Done"));
-    s.comments = vec![first.clone()];
+    let mut reply = comment("Bob", "Done");
+    reply.replies.push(comment("Cy", "Thanks"));
+    first.replies.push(reply);
+    s.comments = vec![first.clone(), comment("Dee", "Later")];
     let (bytes, lost) = crate::export_report(&p).unwrap();
     assert!(lost.iter().any(|l| l.contains("replies")), "{lost:?}");
     let back = read(&bytes);
     let got = &back.slides[0].comments;
-    assert_eq!(got.len(), 2);
+    // A reply to a reply comes right after the reply it answers.
+    let texts: Vec<&str> = got.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(texts[1..], ["Done", "Thanks", "Later"]);
     let (a, b) = (&got[0], &got[1]);
     assert_eq!((a.author.as_str(), a.initials.as_str(), a.text.as_str(), a.date.as_str()), ("Ann", "A", first.text.as_str(), first.date.as_str()));
     assert!((a.x - first.x).abs() < 0.2 && (a.y - first.y).abs() < 0.2);
@@ -670,6 +747,13 @@ fn slide_show_settings_and_custom_shows_read_back() {
     assert_eq!(back.custom_shows[0].slides, [back.slides[1].id]);
     p.show = craft_pptx::ShowSettings { range: Some((2, 2)), show_type: "browsed".into(), ..Default::default() };
     assert_eq!(read(&crate::export(&p).unwrap()).show, p.show);
+    // A chosen custom show wins over a range, and a missing member is named.
+    p.show.custom_show = Some("Short".into());
+    p.custom_shows[0].slides.push(craft_pptx::SlideId(9999));
+    let (bytes, lost) = crate::export_report(&p).unwrap();
+    let show = read(&bytes).show;
+    assert_eq!((show.custom_show.as_deref(), show.range), (Some("Short"), None));
+    assert!(lost.iter().any(|l| l.contains("not in the presentation")), "{lost:?}");
 }
 
 #[test]
@@ -773,10 +857,41 @@ fn a_notes_page_too_tall_for_the_file_keeps_its_shapes_on_the_page() {
     let user = file.read_path_capped("Current User", bytes.len() as u64).unwrap();
     let stream = records(&bytes);
     let d = crate::doc::read(&user, &stream).unwrap();
-    let height = d.document_atom().unwrap().notes_h;
-    let page = crate::draw::drawing(&d.notes[0].rec);
-    assert!(!page.shapes.is_empty());
-    assert!(page.shapes.iter().filter_map(|s| s.anchor).all(|a| a.bottom <= f64::from(height)), "{height}");
+    let atom = d.document_atom().unwrap();
+    let (width, height) = (f64::from(atom.notes_w), f64::from(atom.notes_h));
+    for page in [&d.notes[0].rec, d.notes_master.as_ref().unwrap()] {
+        let page = crate::draw::drawing(page);
+        // The slide image and the notes body, each placed and on the page.
+        let placed: Vec<_> = page.shapes.iter().filter(|s| s.placeholder.is_some()).map(|s| s.anchor.expect("an anchor")).collect();
+        assert_eq!(placed.len(), 2);
+        assert!(placed.iter().all(|a| a.bottom <= height && a.right <= width), "{placed:?} {width} {height}");
+    }
+}
+
+#[test]
+fn notes_take_their_places_and_style_from_the_notes_master_only() {
+    let mut p = deck();
+    // The slide master's body is wider than a notes page.
+    Arc::make_mut(&mut p.slides[0]).notes = TextBody::from_text("Speaker text");
+    let back = read(&crate::export(&p).unwrap());
+    let body = |m: &craft_pptx::Master| m.shapes.iter().find(|s| s.ph_type() == Some(PhType::Body)).and_then(|s| s.xfrm).unwrap();
+    let b = body(back.notes_master.as_deref().unwrap());
+    assert!(b.x + b.w <= back.notes_size.width + 0.5, "{b:?}");
+    // A notes master with a 24-point notes style and a tall page written shorter.
+    let mut nm = (*p.masters[0]).clone();
+    nm.layouts.clear();
+    let mut body_ph = shape(2001, [50.0, 5000.0, 400.0, 1000.0]);
+    body_ph.ph = Some(Placeholder { kind: PhType::Body, idx: 1, ..Default::default() });
+    nm.shapes = vec![body_ph];
+    nm.body_style.levels =
+        vec![Some(LevelStyle { run: craft_pptx::text::RunProps { size: Some(24.0), ..Default::default() }, ..Default::default() })];
+    p.notes_master = Some(Arc::new(nm));
+    p.notes_size.height = 120.0 * 72.0;
+    let back = read(&crate::export(&p).unwrap());
+    let b = body(back.notes_master.as_deref().unwrap());
+    assert!(b.y + b.h <= back.notes_size.height + 0.5, "{b:?} {:?}", back.notes_size);
+    let size = back.slides[0].notes.paragraphs[0].runs[0].props.size;
+    assert_eq!(size, Some(24.0));
 }
 
 #[test]
@@ -787,6 +902,139 @@ fn presentation_settings_the_file_does_not_take_are_named() {
     p.sections = vec![craft_pptx::Section { name: "Intro".into(), ..Default::default() }];
     let (_, lost) = crate::export_report(&p).unwrap();
     assert!(lost.iter().any(|l| l.contains("sections")), "{lost:?}");
+}
+
+#[test]
+fn a_bitmap_with_a_gap_before_its_pixels_reads_back_tightly_packed() {
+    // A 1x1 24-bit BMP whose pixels start 4 bytes after its 40-byte header.
+    let bmp = |gap: usize| {
+        let mut b = b"BM".to_vec();
+        b.extend_from_slice(&((54 + gap + 4) as u32).to_le_bytes());
+        b.extend_from_slice(&[0; 4]);
+        b.extend_from_slice(&((54 + gap) as u32).to_le_bytes());
+        b.extend_from_slice(&40u32.to_le_bytes());
+        b.extend_from_slice(&1i32.to_le_bytes());
+        b.extend_from_slice(&1i32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&24u16.to_le_bytes());
+        b.extend_from_slice(&[0; 24]);
+        b.extend(std::iter::repeat_n(0xAA, gap));
+        b.extend_from_slice(&[1, 2, 3, 0]);
+        b
+    };
+    let mut p = deck();
+    let media = p.add_media("image2.bmp", "image/bmp", bmp(4)).unwrap();
+    let s = Arc::make_mut(&mut p.slides[0]);
+    let mut pic = shape(1040, [60.0, 300.0, 50.0, 50.0]);
+    pic.kind = ShapeKind::Picture { fill: craft_pptx::style::PictureFill { media, ..Default::default() } };
+    s.shapes.push(pic);
+    let back = read(&crate::export(&p).unwrap());
+    let pic = find(&back.slides[0], |sh| sh.name == "Shape 1040");
+    let ShapeKind::Picture { fill } = &pic.kind else { panic!("not a picture") };
+    assert_eq!(back.media(fill.media).unwrap().data.as_slice(), bmp(0).as_slice());
+}
+
+#[test]
+fn theme_background_styles_and_group_fills_are_written_as_their_fills() {
+    let mut p = deck();
+    let c = |r, g, b| ColorRef::rgb(Rgba::rgb(r, g, b));
+    let stop = |pos: f64, color: ColorRef| craft_pptx::style::GradientStop { pos, color };
+    let m = Arc::make_mut(&mut p.masters[0]);
+    m.theme.format.bg_fills[2] = Fill::Gradient(craft_pptx::style::Gradient {
+        stops: vec![stop(0.0, c(255, 0, 0)), stop(1.0, c(0, 0, 255))],
+        shape: Some(craft_pptx::style::GradientShape::Linear { angle: 90.0, scaled: false }),
+        flip: None,
+        rotate_with_shape: Some(true),
+        tile: [0.0; 4],
+    });
+    let s = Arc::make_mut(&mut p.slides[0]);
+    s.background = Some(craft_pptx::Background::Ref { idx: 1003, color: c(0, 0, 0) });
+    let group = s.shapes.iter_mut().find(|sh| sh.id == ShapeId(1005)).unwrap();
+    group.fill = Some(Fill::solid(c(0, 160, 80)));
+    let ShapeKind::Group { children, .. } = &mut group.kind else { panic!("not a group") };
+    children[0].fill = Some(Fill::Group);
+    let back = read(&crate::export(&p).unwrap());
+    let s = &back.slides[0];
+    assert!(matches!(&s.background, Some(craft_pptx::Background::Fill { fill: Fill::Gradient(_) })), "{:?}", s.background);
+    let ShapeKind::Group { children, .. } = &find(s, |sh| sh.name == "Shape 1005").kind else { panic!("not a group") };
+    assert_eq!(children[0].fill, Some(Fill::solid(c(0, 160, 80))));
+}
+
+#[test]
+fn text_direction_and_paragraph_direction_read_back() {
+    let mut p = deck();
+    let s = Arc::make_mut(&mut p.slides[0]);
+    let tb = s.shapes.iter_mut().find(|sh| sh.id == ShapeId(1002)).unwrap();
+    let t = tb.text.as_mut().unwrap();
+    t.body.vert = Some(craft_pptx::text::TextDir::Vertical270);
+    t.paragraphs[0].props.rtl = Some(true);
+    let back = read(&crate::export(&p).unwrap());
+    let t = find(&back.slides[0], |sh| sh.name == "Shape 1002").text.as_ref().unwrap();
+    assert_eq!(t.body.vert, Some(craft_pptx::text::TextDir::Vertical270));
+    assert_eq!(t.paragraphs[0].props.rtl, Some(true));
+}
+
+#[test]
+fn text_formatting_the_file_cannot_hold_is_named() {
+    let mut p = deck();
+    let s = Arc::make_mut(&mut p.slides[0]);
+    let tb = s.shapes.iter_mut().find(|sh| sh.id == ShapeId(1002)).unwrap();
+    let run = &mut tb.text.as_mut().unwrap().paragraphs[0].runs[0].props;
+    run.strike = Some(craft_pptx::text::Strike::Single);
+    run.font = Some("A font name that runs well past thirty-one characters".into());
+    let (_, lost) = crate::export_report(&p).unwrap();
+    for want in ["strikethrough", "font names past 31"] {
+        assert!(lost.iter().any(|l| l.contains(want)), "{want}: {lost:?}");
+    }
+}
+
+#[test]
+fn placeholders_listed_out_of_order_keep_their_layout_places() {
+    let mut p = deck();
+    let two = Arc::make_mut(&mut p.masters[0]).layouts.iter_mut().find(|l| l.kind == craft_pptx::LayoutType::TwoContent).unwrap();
+    for (idx, x) in [(1, 40.0), (2, 380.0)] {
+        let mut place = shape(1060 + idx, [x, 130.0, 300.0, 300.0]);
+        place.ph = Some(Placeholder { kind: PhType::Obj, idx, ..Default::default() });
+        two.shapes.push(place);
+    }
+    let two = &*two;
+    let (layout, places): (_, Vec<Placeholder>) =
+        (two.id, two.shapes.iter().filter_map(|s| s.ph.clone()).filter(|ph| matches!(ph.kind, PhType::Body | PhType::Obj)).collect());
+    assert_eq!(places.len(), 2);
+    let mut slide = (*p.slides[0]).clone();
+    slide.layout = layout;
+    slide.shapes.retain(|sh| sh.ph_type() == Some(PhType::Title));
+    // The right-hand placeholder first.
+    for (i, ph) in places.iter().enumerate().rev() {
+        let mut sh = shape(1050 + i as u32, [0.0, 0.0, 0.0, 0.0]);
+        sh.xfrm = None;
+        sh.ph = Some(ph.clone());
+        sh.text = Some(TextBody::from_text(&format!("place {i}")));
+        slide.shapes.push(sh);
+    }
+    p.slides = vec![Arc::new(slide)];
+    let back = read(&crate::export(&p).unwrap());
+    let s = &back.slides[0];
+    for (i, place) in places.iter().enumerate() {
+        let sh = s.shapes.iter().find(|sh| sh.text.as_ref().is_some_and(|t| t.text() == format!("place {i}"))).unwrap();
+        // Its index is its layout place's, and it sits there.
+        assert_eq!(sh.ph.as_ref().unwrap().idx, place.idx);
+        assert!((sh.xfrm.unwrap().x - [40.0, 380.0][i]).abs() < 1.0, "place {i}: {:?}", sh.xfrm);
+    }
+}
+
+#[test]
+fn presets_with_two_shape_types_are_written_as_the_one_they_name() {
+    use super::draw::preset_type;
+    assert_eq!(preset_type("star16"), Some(59));
+    assert_eq!(preset_type("wedgeRoundRectCallout"), Some(62));
+    // Every name written reads back as itself.
+    for t in 0..=202u16 {
+        if let Some(name) = crate::geom::preset_name(t) {
+            let back = preset_type(name).and_then(crate::geom::preset_name);
+            assert_eq!(back, Some(name), "{t}");
+        }
+    }
 }
 
 #[test]
@@ -865,6 +1113,8 @@ fn directional_transitions_with_no_option_keep_their_effect() {
 #[test]
 fn a_transition_option_or_length_the_file_cannot_hold_is_named() {
     assert!(crate::writable_transition("blinds", "vert") && !crate::writable_transition("blinds", "diagonal"));
+    // No option: the shape and wheel the .pptx writer gives them.
+    assert!(crate::writable_transition("shape", "") && crate::writable_transition("clock", ""));
     let mut p = deck();
     let s = Arc::make_mut(&mut p.slides[0]);
     s.transition = Some(craft_pptx::Transition { kind: "fade".into(), duration_ms: 1000, advance_on_click: true, ..Default::default() });
@@ -875,6 +1125,50 @@ fn a_transition_option_or_length_the_file_cannot_hold_is_named() {
     let (bytes, lost) = crate::export_report(&p).unwrap();
     assert!(lost.iter().any(|l| l.contains("advancing")), "{lost:?}");
     assert!(read(&bytes).slides[0].transition.as_ref().and_then(|t| t.advance_after_ms).is_some_and(|ms| ms < 90_000_000));
+}
+
+/// A minimal WAV file: a RIFF header, a format chunk and `n` samples.
+fn wav(n: u8) -> Vec<u8> {
+    let data: Vec<u8> = (0..n).collect();
+    let mut b = b"RIFF".to_vec();
+    b.extend_from_slice(&(36 + u32::from(n)).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&[1, 0, 1, 0, 0x40, 0x1F, 0, 0, 0x40, 0x1F, 0, 0, 1, 0, 8, 0]);
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&u32::from(n).to_le_bytes());
+    b.extend_from_slice(&data);
+    b
+}
+
+#[test]
+fn transition_sounds_are_written_once_and_read_back_with_their_loop() {
+    let mut p = deck();
+    let chime = p.add_media("chime.wav", "audio/wav", wav(40)).unwrap();
+    let mp3 = p.add_media("song.mp3", "audio/mpeg", b"ID3\x04\0\0\0\0\0\0rest".to_vec()).unwrap();
+    let template = (*p.slides[1]).clone();
+    p.slides.truncate(1);
+    for (i, (sound, sound_loop)) in [(chime, true), (chime, false), (mp3, false)].into_iter().enumerate() {
+        let mut s = template.clone();
+        s.id = SlideId(300 + i as u32);
+        s.hidden = false;
+        s.transition = Some(craft_pptx::Transition { kind: "fade".into(), duration_ms: 750, sound: Some(sound), sound_loop, ..Default::default() });
+        p.slides.push(Arc::new(s));
+    }
+    let (bytes, lost) = crate::export_report(&p).unwrap();
+    assert!(lost.iter().any(|l| l.contains("transition sounds")), "{lost:?}");
+    // One sound in the collection for the two slides that share it.
+    let mut sounds = 0;
+    each_record(&records(&bytes), &mut |r| sounds += usize::from(r.kind == 0x07E6));
+    assert_eq!(sounds, 1);
+    let back = read(&bytes);
+    let t: Vec<_> = back.slides[1..].iter().map(|s| s.transition.as_ref().unwrap()).collect();
+    assert_eq!(t[0].sound, t[1].sound);
+    let media = back.media(t[0].sound.unwrap()).unwrap();
+    assert_eq!(media.data.as_slice(), p.media(chime).unwrap().data.as_slice());
+    assert!(media.name.starts_with("chime"));
+    assert_eq!((t[0].sound_loop, t[1].sound_loop), (true, false));
+    assert!(t[2].sound.is_none() && t[2].kind == "fade", "the effect stays when the sound can't");
 }
 
 fn table() -> craft_pptx::Table {
@@ -1032,4 +1326,188 @@ fn the_document_lists_its_links_in_order_with_its_slide_counts() {
     assert_eq!(hidden, Some(1));
     // LibreOffice drops the list's last link unless a document identifier comes before it.
     assert!(guid_first);
+}
+
+#[test]
+fn click_sounds_share_the_collection_with_transitions_and_read_back() {
+    let mut p = deck();
+    let chime = p.add_media("chime.wav", "audio/wav", wav(30)).unwrap();
+    let mp3 = p.add_media("song.mp3", "audio/mpeg", b"ID3\x04\0\0\0\0\0\0rest".to_vec()).unwrap();
+    let s = Arc::make_mut(&mut p.slides[0]);
+    s.transition = Some(craft_pptx::Transition { kind: "fade".into(), duration_ms: 750, sound: Some(chime), ..Default::default() });
+    let mut button = shape(1021, [20.0, 20.0, 10.0, 10.0]);
+    button.click = Some(Hyperlink { sound: Some(chime), ..link(Action::NextSlide) });
+    button.hover = Some(Hyperlink { sound: Some(mp3), ..link(Action::PreviousSlide) });
+    s.shapes.push(button);
+    let tb = s.shapes.iter_mut().find(|sh| sh.id == ShapeId(1002)).unwrap();
+    tb.text.as_mut().unwrap().paragraphs[0].runs[1].props.link = Some(Hyperlink { sound: Some(chime), ..link(Action::LastSlide) });
+    let (bytes, lost) = crate::export_report(&p).unwrap();
+    assert!(lost.iter().any(|l| l.contains("click action sounds")), "{lost:?}");
+    let mut sounds = 0;
+    each_record(&records(&bytes), &mut |r| sounds += usize::from(r.kind == 0x07E6));
+    assert_eq!(sounds, 1, "the chime is stored once");
+    let back = read(&bytes);
+    let s = &back.slides[0];
+    let button = find(s, |sh| sh.name == "Shape 1021");
+    let played = button.click.as_ref().and_then(|h| h.sound).unwrap();
+    assert_eq!(back.media(played).unwrap().data.as_slice(), p.media(chime).unwrap().data.as_slice());
+    assert_eq!(s.transition.as_ref().and_then(|t| t.sound), Some(played));
+    assert!(button.hover.as_ref().is_some_and(|h| h.sound.is_none() && h.action == Action::PreviousSlide), "the action stays without its sound");
+    let tb = find(s, |sh| sh.name == "Shape 1002");
+    let run_sound = tb.text.as_ref().unwrap().paragraphs[0].runs.iter().find_map(|r| r.props.link.as_ref()?.sound);
+    assert_eq!(run_sound, Some(played));
+}
+
+/// An animation of `shape` from the model's preset list.
+fn anim(shape: u32, class: craft_pptx::AnimClass, effect: &str, option: &str, start: craft_pptx::AnimStart) -> craft_pptx::Animation {
+    let info = craft_pptx::anim::animation_info(effect, class).unwrap();
+    craft_pptx::Animation {
+        shape: ShapeId(shape),
+        class,
+        effect: effect.into(),
+        option: option.into(),
+        start,
+        duration_ms: info.4,
+        preset_id: Some(info.3),
+        ..Default::default()
+    }
+}
+
+/// A slide's animations as (shape name, class, effect, option, start, delay, duration, trigger
+/// name, paragraph, text build), for comparing across files whose shape ids differ.
+fn anim_summary(s: &Slide) -> Vec<String> {
+    let name = |id: ShapeId| craft_pptx::find_shape(&s.shapes, id).map(|sh| sh.name.clone()).unwrap_or_default();
+    s.animations
+        .iter()
+        .map(|a| {
+            format!(
+                "{} {:?} {} {} {:?} {} {} {:?} {:?} {:?}",
+                name(a.shape),
+                a.class,
+                a.effect,
+                a.option,
+                a.start,
+                a.delay_ms,
+                a.duration_ms,
+                a.trigger.map(name),
+                a.paragraph,
+                a.text_build
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn animations_are_written_as_a_timeline_that_reads_back() {
+    use craft_pptx::anim::TextBuild;
+    use craft_pptx::{AnimClass as C, AnimStart as St};
+    let mut p = deck();
+    let s = Arc::make_mut(&mut p.slides[0]);
+    let mut wipe = anim(1002, C::Entrance, "wipe", "l", St::AfterPrevious);
+    (wipe.delay_ms, wipe.text_build) = (250, TextBuild::ByParagraph);
+    let mut colour = anim(1003, C::Emphasis, "fontColor", "", St::OnClick);
+    colour.color = Some(ColorRef::rgb(Rgba::rgb(200, 20, 20)));
+    let mut triggered = anim(1003, C::Entrance, "fade", "", St::OnClick);
+    triggered.trigger = Some(ShapeId(1004));
+    s.animations = vec![
+        anim(1001, C::Entrance, "fly", "l", St::OnClick),
+        wipe,
+        anim(1003, C::Emphasis, "spin", "clockwise", St::WithPrevious),
+        colour,
+        anim(1004, C::Exit, "fade", "", St::OnClick),
+        anim(1006, C::Path, "lines", "down", St::OnClick),
+        triggered,
+    ];
+    let (bytes, lost) = crate::export_report(&p).unwrap();
+    assert!(lost.is_empty(), "{lost:?}");
+    let back = read(&bytes);
+    // What a .pptx round trip keeps, the .ppt one keeps too.
+    let via_pptx = craft_pptx::import(&craft_pptx::export(&p, &AppDefaults).unwrap(), &AppDefaults).unwrap();
+    assert_eq!(anim_summary(&back.slides[0]), anim_summary(&via_pptx.slides[0]));
+}
+
+/// The PowerPoint 97 builds written beside the timeline: each shape's first entrance, in order,
+/// reads back as the same effect, start and text build.
+#[test]
+fn first_entrances_are_also_written_as_powerpoint_97_builds() {
+    use craft_pptx::anim::TextBuild;
+    use craft_pptx::{AnimClass as C, AnimStart as St};
+    let mut wipe = anim(2, C::Entrance, "wipe", "t", St::AfterPrevious);
+    (wipe.delay_ms, wipe.text_build) = (750, TextBuild::ByParagraph);
+    let mut dissolve = anim(4, C::Entrance, "dissolve", "", St::OnClick);
+    dissolve.after = Some("hide".into());
+    let anims = [
+        anim(1, C::Entrance, "fly", "rb", St::OnClick),
+        wipe,
+        anim(1, C::Entrance, "fade", "", St::OnClick),
+        anim(3, C::Emphasis, "spin", "clockwise", St::OnClick),
+        anim(3, C::Entrance, "fade", "", St::OnClick),
+        dissolve,
+    ];
+    let atoms = crate::anim97::atoms(&anims);
+    let scheme = [Rgba::rgb(0, 0, 0); 8];
+    let back: Vec<(i16, craft_pptx::Animation)> =
+        atoms.iter().map(|(id, b)| crate::anim97::read(b, *id, &scheme, None).map(|(o, a, _)| (o, a)).expect("a build")).collect();
+    // Shape 1's second entrance and shape 3, which first moves, have no build of their own.
+    let firsts = [&anims[0], &anims[1], &anims[5]];
+    assert_eq!(back.len(), firsts.len());
+    assert!(back.windows(2).all(|w| w[0].0 < w[1].0), "builds keep their order");
+    for ((_, b), a) in back.iter().zip(firsts) {
+        assert_eq!(
+            (b.shape, &b.effect, &b.option, b.start, b.delay_ms, b.text_build, &b.after),
+            (a.shape, &a.effect, &a.option, a.start, a.delay_ms, a.text_build, &a.after)
+        );
+    }
+}
+
+/// The slide's hash of its PowerPoint 97 builds, which tells a reader the timeline still
+/// matches them, is the hash of the builds the file holds.
+#[test]
+fn the_timeline_hash_matches_the_builds_written() {
+    use craft_pptx::{AnimClass as C, AnimStart as St};
+    let mut p = deck();
+    Arc::make_mut(&mut p.slides[0]).animations = vec![
+        anim(1003, C::Entrance, "fly", "l", St::OnClick),
+        anim(1002, C::Entrance, "wipe", "l", St::AfterPrevious),
+        anim(1004, C::Exit, "fade", "", St::OnClick),
+    ];
+    let stream = records(&crate::export(&p).unwrap());
+    let (mut spid, mut builds, mut hashes) = (0, vec![], vec![]);
+    each_record(&stream, &mut |r| match r.kind {
+        0xF00A => spid = r.u32(0).unwrap_or(0),
+        0x0FF1 => builds.push((spid, <[u8; crate::anim97::ATOM_LEN]>::try_from(r.data).unwrap())),
+        // The PowerPoint 2002 tag's data blob holds records of its own.
+        0x138B => each_record(r.data, &mut |t| hashes.extend((t.kind == 0x2B00).then(|| t.u32(0).unwrap()))),
+        _ => {}
+    });
+    assert_eq!(builds.len(), 2, "the two entrances have builds");
+    assert_eq!(hashes, [crate::anim97::hash(&builds)]);
+}
+
+/// Effect sounds go in the document's sound collection, shared with a transition playing the
+/// same one, and read back as that media; a sound the file can't embed is named.
+#[test]
+fn effect_sounds_are_written_to_the_sound_collection_and_read_back() {
+    use craft_pptx::{AnimClass as C, AnimStart as St};
+    let mut p = deck();
+    let chime = p.add_media("chime.wav", "audio/wav", wav(30)).unwrap();
+    let mp3 = p.add_media("song.mp3", "audio/mpeg", b"ID3\x04\0\0\0\0\0\0rest".to_vec()).unwrap();
+    let s = Arc::make_mut(&mut p.slides[0]);
+    s.transition = Some(craft_pptx::Transition { kind: "fade".into(), duration_ms: 750, sound: Some(chime), ..Default::default() });
+    let with = |a: craft_pptx::Animation, m| craft_pptx::Animation { sound: Some(m), ..a };
+    s.animations = vec![
+        with(anim(1001, C::Entrance, "fly", "l", St::OnClick), chime),
+        anim(1003, C::Emphasis, "spin", "clockwise", St::OnClick),
+        with(anim(1004, C::Exit, "fade", "", St::OnClick), mp3),
+    ];
+    let (bytes, lost) = crate::export_report(&p).unwrap();
+    assert_eq!(lost.iter().filter(|l| l.contains("sound")).collect::<Vec<_>>(), ["animation sounds that aren't embedded WAV or AIFF"]);
+    let mut sounds = 0;
+    each_record(&records(&bytes), &mut |r| sounds += usize::from(r.kind == 0x07E6));
+    assert_eq!(sounds, 1, "the transition and the effect share one sound");
+    let back = read(&bytes);
+    let a = &back.slides[0].animations;
+    assert_eq!(a.iter().map(|a| a.sound.is_some()).collect::<Vec<_>>(), [true, false, false]);
+    assert_eq!(a[0].sound, back.slides[0].transition.as_ref().unwrap().sound);
+    assert_eq!(back.media(a[0].sound.unwrap()).unwrap().data, p.media(chime).unwrap().data);
 }

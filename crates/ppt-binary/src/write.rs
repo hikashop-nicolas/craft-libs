@@ -7,10 +7,11 @@
 
 mod draw;
 mod text;
+mod timeline;
 
 use std::collections::HashMap;
 
-use craft_pptx::{LayoutType, Master, PhType, Presentation, Rgba, SchemeSlot, Slide, TextBody};
+use craft_pptx::{LayoutType, Master, PhType, Presentation, Rgba, SchemeSlot, ShapeId, Slide, TextBody};
 
 use crate::doc::rt;
 use draw::{Drawing, Page, PageKind, Pictures};
@@ -54,6 +55,7 @@ pub fn export_report(p: &Presentation) -> Result<(Vec<u8>, Vec<String>), WriteEr
         p,
         fonts: Fonts::default(),
         pictures: Pictures::default(),
+        sounds: crate::sound::Collection::new(p),
         lost: Vec::new(),
         links: Default::default(),
         drawings: 0,
@@ -75,6 +77,7 @@ pub(crate) struct Writer<'a> {
     pub p: &'a Presentation,
     pub fonts: Fonts,
     pub pictures: Pictures,
+    pub sounds: crate::sound::Collection,
     pub lost: Vec<String>,
     pub links: crate::link::Links,
     /// Drawings written so far (each one an OfficeArt drawing id) and their shapes.
@@ -82,8 +85,15 @@ pub(crate) struct Writer<'a> {
     shapes_saved: u32,
     /// The next free shape id cluster (1,024 ids each).
     next_cluster: u32,
-    /// (drawing id, cluster, last shape id in it) of each cluster used, for the drawing group.
-    clusters: Vec<(u32, u32, u32)>,
+    /// Each cluster used, for the drawing group.
+    clusters: Vec<Cluster>,
+}
+
+/// A shape id cluster: the drawing that took it, its number and the last shape id used in it.
+struct Cluster {
+    drawing: u32,
+    index: u32,
+    last_spid: u32,
 }
 
 impl Writer<'_> {
@@ -109,7 +119,7 @@ impl Writer<'_> {
         let last = d.clusters.len().saturating_sub(1);
         for (i, c) in d.clusters.iter().enumerate() {
             let used = if i == last { d.next_spid.saturating_sub(1) } else { c * 1024 + 1023 };
-            self.clusters.push((d.id, *c, used));
+            self.clusters.push(Cluster { drawing: d.id, index: *c, last_spid: used });
         }
         self.shapes_saved += d.count;
     }
@@ -283,7 +293,14 @@ impl Writer<'_> {
         let m0 = &p.masters[0];
         let scheme = m0.scheme();
         let default_style = {
-            let mut cx = TextCtx { fonts: &mut self.fonts, links: &mut self.links, scheme: &scheme, theme: &m0.theme.fonts, lost: vec![] };
+            let mut cx = TextCtx {
+                fonts: &mut self.fonts,
+                links: &mut self.links,
+                sounds: &mut self.sounds,
+                scheme: &scheme,
+                theme: &m0.theme.fonts,
+                lost: vec![],
+            };
             let style = text::master_style(4, &p.default_text_style, None, &mut cx);
             (style, cx.lost)
         };
@@ -303,12 +320,16 @@ impl Writer<'_> {
                 default_style,
             ],
         );
-        let mut dgg =
-            le32(&[self.clusters.iter().map(|c| c.2).max().unwrap_or(1024) + 1, self.clusters.len() as u32 + 1, self.shapes_saved, self.drawings]);
+        let mut dgg = le32(&[
+            self.clusters.iter().map(|c| c.last_spid).max().unwrap_or(1024) + 1,
+            self.clusters.len() as u32 + 1,
+            self.shapes_saved,
+            self.drawings,
+        ]);
         // One entry per cluster, in cluster order: the drawing that owns it and its next free id.
-        self.clusters.sort_unstable_by_key(|c| c.1);
-        for (id, cluster, last) in &self.clusters {
-            dgg.extend_from_slice(&le32(&[*id, last - cluster * 1024 + 1]));
+        self.clusters.sort_unstable_by_key(|c| c.index);
+        for c in &self.clusters {
+            dgg.extend_from_slice(&le32(&[c.drawing, c.last_spid - c.index * 1024 + 1]));
         }
         let mut dgg_kids = vec![atom(FDGG, 0, &dgg)];
         if let Some(b) = self.pictures.bstore() {
@@ -316,8 +337,9 @@ impl Writer<'_> {
         }
         let mut parts = vec![atom_ver(1, rt::DOCUMENT_ATOM, 0, &doc_atom)];
         parts.extend(self.links.list());
+        parts.push(environment);
+        parts.extend(self.sounds.container());
         parts.extend([
-            environment,
             container(rt::DRAWING_GROUP, 0, &[container(rt::DGG_CONTAINER, 0, &dgg_kids)]),
             container(rt::SLIDE_LIST_WITH_TEXT, 1, &masters),
         ]);
@@ -354,7 +376,14 @@ impl Writer<'_> {
         }
         let drawing = d.finish(self, m.background.as_ref());
         let colors = m.scheme();
-        let mut cx = TextCtx { fonts: &mut self.fonts, links: &mut self.links, scheme: &colors, theme: &m.theme.fonts, lost: vec![] };
+        let mut cx = TextCtx {
+            fonts: &mut self.fonts,
+            links: &mut self.links,
+            sounds: &mut self.sounds,
+            scheme: &colors,
+            theme: &m.theme.fonts,
+            lost: vec![],
+        };
         // Title and body, with the master's title, body, date, slide number and footer.
         // The scheme in the master's scheme list (instance 6), and as its own after the drawing.
         let mut kids = vec![slide_atom(1, &[1, 2, 7, 9, 8, 0, 0, 0], 0, 0, 0), atom(rt::COLOR_SCHEME, 6, &scheme)];
@@ -401,22 +430,26 @@ impl Writer<'_> {
         if colors == color_scheme(m) {
             flags |= 0x2; // fMasterScheme
         }
+        let page_scheme = scheme.clone();
         let mut d = Drawing::new(self, Page { scheme, master: m, layout, owner: PageKind::Slide });
+        d.builds = crate::anim97::atoms(&s.animations).into_iter().collect();
         for sh in &s.shapes {
             d.shape(self, sh);
         }
         let outline = d.take_outline(&phs);
         let other = d.shape_count() > outline.len();
+        let (spids, built) = (std::mem::take(&mut d.spids), std::mem::take(&mut d.built));
         let drawing = d.finish(self, background);
         let mut kids = vec![slide_atom(geom, &phs, MASTER_ID_BASE + 1 + mi as u32, notes_id, flags)];
         if s.hidden || s.transition.is_some() {
-            let t = crate::transition::write(s.transition.as_ref(), s.hidden);
+            let sound = s.transition.as_ref().and_then(|t| t.sound).and_then(|m| self.sounds.id(m));
+            let t = crate::transition::write(s.transition.as_ref(), s.hidden, sound);
             kids.push(atom(rt::SLIDE_SHOW_SLIDE_INFO, 0, &t.info));
             if t.dropped {
                 self.lose("transitions a .ppt file has no effect for");
             }
             if t.sound {
-                self.lose("transition sounds");
+                self.lose("transition sounds that aren't embedded WAV or AIFF");
             }
             if t.shortened {
                 self.lose("waits before advancing past 23:59:59 (written as 23:59:59)");
@@ -425,9 +458,7 @@ impl Writer<'_> {
                 self.lose("transition lengths other than 0.25, 0.5 or 0.75 seconds (written at the nearest)");
             }
         }
-        if !s.animations.is_empty() {
-            self.lose("animations");
-        }
+        let timeline = self.timeline(s, &spids, &page_scheme, &built);
         kids.push(drawing);
         kids.push(atom(rt::COLOR_SCHEME, 1, &colors));
         let mut lost = vec![];
@@ -435,10 +466,71 @@ impl Writer<'_> {
         for l in lost {
             self.lose(l);
         }
-        if !comments.is_empty() {
-            kids.push(draw::binary_tag("___PPT10", &comments));
+        let ppt10 = [comments, timeline].concat();
+        if !ppt10.is_empty() {
+            kids.push(draw::binary_tag("___PPT10", &ppt10));
         }
         (container(rt::SLIDE, 0, &kids), outline, other)
+    }
+
+    /// The slide's animation records for its `___PPT10` tag: the build hash, the time node tree
+    /// and the build list, from the shape ids the drawing gave and the builds it wrote.
+    fn timeline(
+        &mut self,
+        s: &Slide,
+        spids: &HashMap<ShapeId, u32>,
+        scheme: &craft_pptx::ColorScheme,
+        built: &[(u32, [u8; crate::anim97::ATOM_LEN])],
+    ) -> Vec<Vec<u8>> {
+        if s.animations.is_empty() {
+            return vec![];
+        }
+        if s.animations.iter().any(|a| !spids.contains_key(&a.shape)) {
+            self.lose("animations of shapes the file leaves out");
+        }
+        // Each effect sound's id in the document's collection.
+        let mut sounds: HashMap<craft_pptx::MediaId, u32> = HashMap::new();
+        for m in s.animations.iter().filter_map(|a| a.sound) {
+            if sounds.contains_key(&m) {
+                continue;
+            }
+            match self.sounds.id(m) {
+                Some(id) => {
+                    sounds.insert(m, id);
+                }
+                None => self.lose("animation sounds that aren't embedded WAV or AIFF"),
+            }
+        }
+        let by_spid: HashMap<u32, ShapeId> = spids.iter().map(|(id, spid)| (*spid, *id)).collect();
+        let paragraphs = |spid: u32, st: usize, en: usize| {
+            let text = craft_pptx::find_shape(&s.shapes, *by_spid.get(&spid)?)?.text.as_ref()?;
+            // UTF-16 units, a paragraph end and a line break counting one.
+            let len = |p: &craft_pptx::Paragraph| -> usize {
+                p.runs
+                    .iter()
+                    .map(|r| if matches!(r.kind, craft_pptx::text::RunKind::Break) { 1 } else { r.text.encode_utf16().count() })
+                    .sum::<usize>()
+                    + 1
+            };
+            let start: usize = text.paragraphs.get(..st)?.iter().map(len).sum();
+            let end: usize = text.paragraphs.get(..=en)?.iter().map(len).sum();
+            Some((i32::try_from(start).ok()?, i32::try_from(end).ok()?))
+        };
+        let colour = |name: &str| SchemeSlot::from_xml(name).map(|slot| scheme.get(slot)).map(|c| [c.r, c.g, c.b]);
+        let slide = timeline::Slide { paragraphs: &paragraphs, scheme: &colour };
+        let records =
+            craft_pptx::anim::timing_markup(&s.animations, &s.shapes, &|id| spids.get(&id).copied(), &|m| sounds.get(&m).map(u32::to_string))
+                .and_then(|m| timeline::records(&m, &slide));
+        let Some(t) = records else {
+            self.lose("animations");
+            return vec![];
+        };
+        if t.untargeted {
+            self.lose("animations of parts of a shape other than its text");
+        }
+        let mut out = vec![atom(HASH_CODE, 0, &crate::anim97::hash(built).to_le_bytes()), t.tree];
+        out.extend(t.builds);
+        out
     }
 
     fn notes(&mut self, s: &Slide, slide_id: u32) -> Vec<u8> {
@@ -478,6 +570,8 @@ impl Writer<'_> {
 
 const TEXT_SI_EXCEPTION: u16 = 0x0FA9;
 const END_DOCUMENT: u16 = 0x03EA;
+/// [MS-PPT] `HashCode10Atom`.
+const HASH_CODE: u16 = 0x2B00;
 const FDGG: u16 = 0xF006;
 
 /// A page side as the document atom holds it: 1 to 56 inches, the usual one when it isn't a number.

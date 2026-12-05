@@ -51,6 +51,13 @@ pub struct LinkInfo {
     pub name: Option<String>,
 }
 
+impl LinkInfo {
+    /// The sound the action plays (`soundIdRef`), if any.
+    pub fn sound(&self) -> Option<u32> {
+        self.atom.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).filter(|&id| id != 0)
+    }
+}
+
 fn cstring(r: &Rec) -> String {
     String::from_utf16_lossy(&cstring_units(r.data).collect::<Vec<u16>>())
 }
@@ -135,6 +142,15 @@ impl Targets {
     }
 }
 
+/// What the export report names for an action sound the file can't hold.
+pub(crate) const LOST_SOUND: &str = "click action sounds that aren't embedded WAV or AIFF";
+
+/// The sound id `h` plays, from `sounds`, and whether it has a sound that can't be written.
+pub(crate) fn sound_id(h: &Hyperlink, sounds: &mut crate::sound::Collection) -> (Option<u32>, bool) {
+    let id = h.sound.and_then(|m| sounds.id(m));
+    (id, h.sound.is_some() && id.is_none())
+}
+
 /// The document's hyperlink list being written, and the slides' file ids by model id.
 #[derive(Default)]
 pub(crate) struct Links {
@@ -156,9 +172,10 @@ impl Links {
         id
     }
 
-    /// The `InteractiveInfoContainer` for a link, click (instance 0) or mouse over (1); `None` when
-    /// its target can't be written (a slide not in the file).
-    pub fn info(&mut self, h: &Hyperlink, instance: u16) -> Option<Vec<u8>> {
+    /// The `InteractiveInfoContainer` for a link, click (instance 0) or mouse over (1), with the
+    /// id of its sound in the document's collection; `None` when its target can't be written (a
+    /// slide not in the file).
+    pub fn info(&mut self, h: &Hyperlink, instance: u16, sound: Option<u32>) -> Option<Vec<u8>> {
         let mut a = [0u8; 16];
         let mut name = None;
         let (action, jump, link_to, link) = match &h.action {
@@ -184,6 +201,7 @@ impl Links {
                 (CUSTOM_SHOW, 0, 6, 0)
             }
         };
+        a[0..4].copy_from_slice(&sound.unwrap_or(0).to_le_bytes());
         a[4..8].copy_from_slice(&link.to_le_bytes());
         (a[8], a[10], a[12]) = (action, jump, link_to);
         let returns = matches!(h.action, Action::CustomShow { returns: true, .. });

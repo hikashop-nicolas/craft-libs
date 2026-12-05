@@ -1329,12 +1329,24 @@ fn table_group(cells: &[([u32; 4], &str)]) -> Vec<u8> {
 
 #[test]
 fn a_group_marked_as_a_table_reads_as_one() {
-    let bytes = table_group(&[([0, 0, 500, 400], "A"), ([500, 0, 1000, 400], "B"), ([0, 400, 500, 1000], "C"), ([500, 400, 1000, 1000], "D")]);
+    let bytes = table_group(&[([0, 0, 300, 400], "A"), ([300, 0, 1000, 400], "B"), ([0, 400, 300, 1000], "C"), ([300, 400, 1000, 1000], "D")]);
     let p = import(&bytes).unwrap();
     let ShapeKind::Table(t) = &p.slides[0].shapes[0].kind else { panic!("{:?}", p.slides[0].shapes[0].kind) };
     assert_eq!((t.n_rows(), t.n_cols()), (2, 2));
     let texts: Vec<String> = t.rows.iter().flat_map(|r| r.cells.iter().map(|c| c.text.text())).collect();
     assert_eq!(texts, ["A", "B", "C", "D"]);
+    // The grid's sizes are the anchors', in points (eight master units each).
+    let heights: Vec<f64> = t.rows.iter().map(|r| r.height).collect();
+    assert_eq!((t.cols.as_slice(), heights.as_slice()), ([37.5, 87.5].as_slice(), [50.0, 75.0].as_slice()));
+    // A grid cell no shape holds, or an empty shape across two merges: no clean grid.
+    let holes = [
+        table_group(&[([0, 0, 500, 500], "A"), ([500, 0, 1000, 500], "B"), ([0, 500, 500, 1000], "C")]),
+        table_group(&[([0, 0, 500, 1000], "A"), ([500, 0, 1000, 1000], "B"), ([0, 0, 1000, 500], "")]),
+    ];
+    for bytes in holes {
+        let p = import(&bytes).unwrap();
+        assert!(matches!(p.slides[0].shapes[0].kind, ShapeKind::Group { .. }), "{:?}", p.slides[0].shapes[0].kind);
+    }
     // Overlapping cells are no grid: the group stays, with both shapes.
     let bytes = table_group(&[([0, 0, 600, 1000], "A"), ([400, 0, 1000, 1000], "B")]);
     let p = import(&bytes).unwrap();
@@ -1369,7 +1381,17 @@ fn powerpoint_97_animations_read_in_build_order() {
     let (wipe, fly) = (&anims[0], &anims[1]);
     assert_eq!((wipe.effect.as_str(), wipe.option.as_str(), wipe.start), ("wipe", "l", craft_pptx::AnimStart::OnClick));
     assert_eq!((fly.effect.as_str(), fly.option.as_str(), fly.start), ("fly", "b", craft_pptx::AnimStart::AfterPrevious));
-    assert!(fly.delay_ms > wipe.delay_ms);
+    assert_eq!((fly.delay_ms, wipe.delay_ms), (500, 0));
+}
+
+#[test]
+fn a_deeper_paragraph_starts_with_its_owner_after_the_same_delay() {
+    let a = craft_pptx::Animation { start: craft_pptx::AnimStart::AfterPrevious, delay_ms: 500, ..Default::default() };
+    let para = |level: u8, text: &str| craft_pptx::Paragraph { level, runs: vec![craft_pptx::Run::new(text)], ..Default::default() };
+    let text = TextBody { paragraphs: vec![para(0, "One"), para(1, "Two"), para(2, "Deeper")], ..Default::default() };
+    let steps = super::anim97::split_levels(&a, 2, &text).expect("steps");
+    let deeper = steps.iter().find(|s| s.paragraph == Some(2)).unwrap();
+    assert_eq!((deeper.start, deeper.delay_ms), (craft_pptx::AnimStart::WithPrevious, 500));
 }
 
 #[test]

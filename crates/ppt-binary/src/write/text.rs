@@ -3,7 +3,7 @@
 //! `StyleTextPropAtom` and its field atoms).
 
 use craft_drawingml::theme::{FontScheme, FontSet};
-use craft_pptx::text::{Align, Bullet, LevelStyle, ListStyle, ParaProps, Paragraph, RunKind, Spacing};
+use craft_pptx::text::{Align, Bullet, LevelStyle, ListStyle, ParaProps, Paragraph, RunKind, Spacing, Strike};
 use craft_pptx::{ColorScheme, Fill, RunProps, TextBody};
 
 use super::{FontMap, MU, atom, container, le32};
@@ -83,6 +83,7 @@ impl Fonts {
 pub(crate) struct TextCtx<'a> {
     pub fonts: &'a mut Fonts,
     pub links: &'a mut crate::link::Links,
+    pub sounds: &'a mut crate::sound::Collection,
     pub scheme: &'a ColorScheme,
     /// The theme's heading and body fonts, for `+mj-lt`, `+mn-ea` and the like.
     pub theme: &'a FontScheme,
@@ -113,6 +114,9 @@ impl TextCtx<'_> {
             Some(("mn", script)) => set(&self.theme.minor, script),
             _ => f.to_string(),
         };
+        if name.encode_utf16().filter(|u| *u != 0).count() > 31 {
+            self.lost.push("font names past 31 characters (cut)");
+        }
         self.fonts.index(&name)
     }
 }
@@ -288,6 +292,10 @@ pub(crate) fn pf(p: &ParaProps, cx: &mut TextCtx) -> Vec<u8> {
             body.extend_from_slice(&kind.to_le_bytes());
         }
     }
+    if let Some(rtl) = p.rtl {
+        mask |= 1 << 21;
+        body.extend_from_slice(&u16::from(rtl).to_le_bytes());
+    }
     let mut out = mask.to_le_bytes().to_vec();
     out.extend_from_slice(&body);
     out
@@ -340,6 +348,12 @@ fn cf9(r: &RunProps, cx: &mut TextCtx, pp9rt: Option<u8>) -> Vec<u8> {
     if let Some(s) = r.size {
         mask |= 1 << 17;
         body.extend_from_slice(&(s.round().clamp(1.0, 4000.0) as u16).to_le_bytes());
+    }
+    if matches!(r.fill, Some(Fill::Gradient(_) | Fill::Pattern(_))) {
+        cx.lost.push("gradient and pattern text fills (written in one colour)");
+    }
+    if matches!(r.strike, Some(Strike::Single | Strike::Double)) {
+        cx.lost.push("strikethrough text");
     }
     if let Some(c) = r.fill.as_ref().and_then(|f| fill_rgb(f, cx.scheme)) {
         mask |= 1 << 18;
@@ -505,7 +519,11 @@ pub(crate) fn text_block(text: &TextBody, text_type: u32, inherited: &dyn Fn(u8)
         b
     });
     for (start, end, hover, h) in links {
-        if let Some(info) = cx.links.info(h, u16::from(hover)) {
+        let (sound, lost) = crate::link::sound_id(h, cx.sounds);
+        if lost {
+            cx.lost.push(crate::link::LOST_SOUND);
+        }
+        if let Some(info) = cx.links.info(h, u16::from(hover), sound) {
             out.push(info);
             out.push(atom(crate::link::TEXT_INTERACTIVE_INFO, u16::from(hover), &le32(&[start, end])));
         }

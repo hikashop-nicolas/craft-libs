@@ -3853,6 +3853,7 @@ dependencies = [
  "craft-codepage",
  "craft-drawingml",
  "craft-pptx",
+ "craft-xml",
  "image",
  "log",
  "md4",
