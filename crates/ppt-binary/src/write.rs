@@ -78,7 +78,7 @@ pub(crate) struct Writer<'a> {
     pub pictures: Pictures,
     pub sounds: crate::sound::Collection,
     pub lost: Vec<String>,
-    pub links: crate::link::Links,
+    pub links: crate::link::LinkList,
     /// Drawings written so far (each one an OfficeArt drawing id) and their shapes.
     drawings: u32,
     shapes_saved: u32,

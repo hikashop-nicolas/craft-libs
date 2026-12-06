@@ -92,8 +92,8 @@ struct Ctx<'a> {
     master_props: HashMap<(u32, u32), Props<'a>>,
     /// The caller's defaults: the master each of the file's masters starts from.
     app: &'a dyn Defaults,
-    /// Hyperlink targets by `exHyperlinkId` ([`doc::hyperlink_targets`]).
-    link_targets: HashMap<u32, String>,
+    /// Hyperlinks by `exHyperlinkId` ([`doc::hyperlink_targets`]), and the slides they can name.
+    links: crate::link::Links,
     /// Bytes of link targets the links may still copy ([`crate::link::MAX_LINK_TARGET_BYTES`]).
     link_budget: Cell<usize>,
     /// Notes pages converted already. Distinct slides can share a slide id, and so a notes page:
@@ -143,7 +143,7 @@ pub fn convert<'a>(d: &Doc<'a>, pictures: &'a [u8], app: &'a dyn Defaults) -> Pr
         app,
         used_notes: HashSet::new(),
         notes_styles: None,
-        link_targets: doc::hyperlink_targets(&d.document),
+        links: crate::link::Links { targets: doc::hyperlink_targets(&d.document), ..Default::default() },
         link_budget: Cell::new(crate::link::MAX_LINK_TARGET_BYTES),
         anims: Vec::new(),
         master_builds: HashMap::new(),
@@ -165,6 +165,15 @@ pub fn convert<'a>(d: &Doc<'a>, pictures: &'a [u8], app: &'a dyn Defaults) -> Pr
             hide_on_title: atom.as_ref().is_some_and(|a| a.omit_title),
             ..Default::default()
         };
+    }
+
+    // Every slide's id and number are known before any master or slide is read, so a link, a
+    // master's too, can name any slide. Slide n is the file's n-th slide, read or not.
+    let listed: Vec<(&Listed<'a>, SlideId)> =
+        d.slides.iter().filter(|s| s.rec.kind == rt::SLIDE).map_while(|s| Some((s, SlideId(cx.alloc()?)))).collect();
+    for (s, id) in &listed {
+        cx.links.slide_ids.entry(s.slide_id).or_insert(*id);
+        cx.links.slides.push(Some(*id));
     }
 
     // Main masters first, then title masters as layouts of theirs.
@@ -203,12 +212,32 @@ pub fn convert<'a>(d: &Doc<'a>, pictures: &'a [u8], app: &'a dyn Defaults) -> Pr
     let title_layouts: HashSet<LayoutId> = masters.values().filter_map(|m| m.layout).collect();
     let layouts: Vec<LayoutTable> = cx.p.masters.iter().map(|m| layout_table(m, &title_layouts)).collect();
     let find = Find { masters: &masters, first_main: first_main.as_ref(), layouts: &layouts, notes_of: &notes_of };
-    let mut ids = HashMap::new();
-    for s in &d.slides {
-        if s.rec.kind != rt::SLIDE {
-            continue;
+    // A slide with no layout to take is not read. It keeps its number, but a link to it is left
+    // out, on the slides still to read and on the masters already read. A slide id repeated in the
+    // list names the first slide read that has it.
+    let (read, unread): (Vec<_>, Vec<_>) = listed.into_iter().partition(|(s, _)| slide_layout(&find, &s.rec).is_some());
+    if !unread.is_empty() {
+        let gone: HashSet<SlideId> = unread.iter().map(|(_, id)| *id).collect();
+        for slot in &mut cx.links.slides {
+            if slot.is_some_and(|id| gone.contains(&id)) {
+                *slot = None;
+            }
         }
-        if let Some(slide) = cx.slide(d, s, &find) {
+        cx.links.slide_ids.retain(|_, id| !gone.contains(id));
+        for (s, id) in &read {
+            cx.links.slide_ids.entry(s.slide_id).or_insert(*id);
+        }
+        for m in &mut cx.p.masters {
+            let m = Arc::make_mut(m);
+            crate::link::drop_slide_links(&mut m.shapes, &gone, 0);
+            for l in &mut m.layouts {
+                crate::link::drop_slide_links(&mut l.shapes, &gone, 0);
+            }
+        }
+    }
+    let mut ids = HashMap::new();
+    for (s, id) in read {
+        if let Some(slide) = cx.slide(d, s, id, &find) {
             ids.insert(s.slide_id, slide.id);
             cx.p.slides.push(Arc::new(slide));
         }
@@ -274,6 +303,19 @@ struct Find<'f> {
     first_main: Option<&'f MasterInfo>,
     layouts: &'f [LayoutTable],
     notes_of: &'f HashMap<u32, usize>,
+}
+
+/// The layout a slide takes: its title master's, else its master's first of the slide's layout
+/// type, else that master's first. `None` (no layout at all) leaves the slide out.
+fn slide_layout(find: &Find, rec: &Rec) -> Option<LayoutId> {
+    let atom = doc::slide_atom(rec);
+    let info = find.masters.get(&atom.master_id).or(find.first_main);
+    let (index, title_layout) = info.map_or((0, None), |m| (m.index, m.layout));
+    title_layout.or_else(|| {
+        let kind = layout_kind(atom.geom, &atom.placeholders);
+        let (kinds, first) = find.layouts.get(index)?;
+        kinds.iter().find(|(k, _)| *k == kind).map(|(_, id)| *id).or(*first)
+    })
 }
 
 /// A theme named "Imported" carrying a `.ppt` colour scheme's eight colours.
@@ -485,20 +527,15 @@ impl<'a> Ctx<'a> {
         ls
     }
 
-    fn slide(&mut self, d: &Doc<'a>, s: &Listed<'a>, find: &Find) -> Option<Slide> {
+    fn slide(&mut self, d: &Doc<'a>, s: &Listed<'a>, id: SlideId, find: &Find) -> Option<Slide> {
         let atom = doc::slide_atom(&s.rec);
         let info = find.masters.get(&atom.master_id).or(find.first_main).cloned();
-        let (index, master_scheme, styles, title_layout, ids) = match &info {
-            Some(m) => (m.index, m.scheme, m.styles.clone(), m.layout, m.ids),
-            None => (0, DEFAULT_SCHEME, Arc::new(StyleSheet::new(d.document.child(rt::ENVIRONMENT), None)), None, [None; 2]),
+        let (master_scheme, styles, ids) = match &info {
+            Some(m) => (m.scheme, m.styles.clone(), m.ids),
+            None => (DEFAULT_SCHEME, Arc::new(StyleSheet::new(d.document.child(rt::ENVIRONMENT), None)), [None; 2]),
         };
         let scheme = if atom.follow_master_scheme { master_scheme } else { scheme_of(&s.rec).unwrap_or(master_scheme) };
-        let layout = title_layout.or_else(|| {
-            let kind = layout_kind(atom.geom, &atom.placeholders);
-            let (kinds, first) = find.layouts.get(index)?;
-            kinds.iter().find(|(k, _)| *k == kind).map(|(_, id)| *id).or(*first)
-        })?;
-        let id = SlideId(self.alloc()?);
+        let layout = slide_layout(find, &s.rec)?;
         let drawing = draw::drawing(&s.rec);
         // The n-th outline block of a text type takes the n-th numbering entry for that type.
         let mut seen: HashMap<u32, usize> = HashMap::new();
@@ -1098,7 +1135,7 @@ impl<'a> Ctx<'a> {
             .collect();
         let link_at = |ranges: &[(usize, usize, &crate::link::Info)], i: usize| {
             let r = ranges.partition_point(|r| r.0 <= i).checked_sub(1).and_then(|k| ranges.get(k)).filter(|r| i < r.1)?;
-            let mut h = crate::link::hyperlink(r.2, &self.link_targets, &self.link_budget)?;
+            let mut h = crate::link::hyperlink(r.2, &self.links, &self.link_budget)?;
             h.sound = sounds.get(&r.2.sound).copied().flatten();
             Some(h)
         };
@@ -1201,7 +1238,7 @@ impl<'a> Ctx<'a> {
 
     /// The action `info` performs, with its sound.
     fn action(&mut self, info: &crate::link::Info) -> Option<craft_pptx::text::Hyperlink> {
-        let mut h = crate::link::hyperlink(info, &self.link_targets, &self.link_budget)?;
+        let mut h = crate::link::hyperlink(info, &self.links, &self.link_budget)?;
         if info.sound != 0 {
             h.sound = self.sounds.media(&mut self.p, info.sound);
         }
@@ -1225,8 +1262,10 @@ impl<'a> Ctx<'a> {
             .filter(|(k, ..)| *k == instance)
             .filter_map(|(_, begin, end, info)| {
                 let (begin, end) = (usize::try_from(*begin).ok()?, usize::try_from(*end).ok()?);
+                // A range may take in the text's closing paragraph mark, one past its last character.
+                let end = if end == chars.len() + 1 { chars.len() } else { end };
                 (begin < end && end <= chars.len() && !splits_pair(begin) && !splits_pair(end)).then_some(())?;
-                crate::link::resolves(info, &self.link_targets).then_some((begin, end, info))
+                crate::link::resolves(info, &self.links).then_some((begin, end, info))
             })
             .collect();
         ranges.sort_by_key(|r| r.0);

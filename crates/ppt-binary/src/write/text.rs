@@ -82,7 +82,7 @@ impl Fonts {
 /// What text colours resolve against, and where font names are indexed.
 pub(crate) struct TextCtx<'a> {
     pub fonts: &'a mut Fonts,
-    pub links: &'a mut crate::link::Links,
+    pub links: &'a mut crate::link::LinkList,
     pub sounds: &'a mut crate::sound::Collection,
     pub scheme: &'a ColorScheme,
     /// The theme's heading and body fonts, for `+mj-lt`, `+mn-ea` and the like.

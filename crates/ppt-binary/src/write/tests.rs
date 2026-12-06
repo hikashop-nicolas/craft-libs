@@ -218,7 +218,9 @@ fn links_and_actions_on_shapes_and_text_read_back() {
     let back = read(&bytes);
     let s = &back.slides[0];
     let button = find(s, |sh| sh.name == "Shape 1021");
-    // The reader leaves slide jumps out; the file names the slide where other readers find it.
+    // A slide jump reads back, and the file names the slide where other readers find it.
+    assert_eq!(button.click.as_ref().map(|h| &h.action), Some(&Action::Slide { slide: back.slides[1].id }));
+    assert!(button.click.as_ref().is_some_and(|h| h.highlight_click));
     let file = craft_cfb::CompoundFile::open(&bytes).unwrap();
     let (list, ..) = crate::props::doc_summary_for_tests(&file.read_path_capped(crate::props::DOC_SUMMARY_STREAM, 1 << 20).unwrap());
     assert!(list.iter().any(|(t, l)| t.is_empty() && l.contains(",2,")), "{list:?}");
