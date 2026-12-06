@@ -44,7 +44,7 @@ assert!(craft_ppt_binary::import(b"not a .ppt", &craft_pptx::Plain).is_err());
   advancing past a day, animation sounds that aren't embedded WAV or AIFF, animations of shapes the
   file leaves out or of parts of a shape other than its text (such as a chart's), animations of
   paragraphs the text no longer has, turned or flipped tables (written upright), table styles, table
-  rows and columns under half a point (written half a point wide), table cells past the cell limit,
+  rows and columns under half a point (widened to just over half a point), table cells past the cell limit,
   charts, audio and video, ink, freeform geometry (written as its box), preset shapes with no
   PowerPoint 97 shape type (written as rectangles, named), adjustments of presets other than a
   rounded rectangle, crops of picture fills, shapes on layouts, picture bullets, embedded objects
