@@ -111,6 +111,8 @@ struct Ctx<'a> {
     targets: crate::link::Targets,
     /// Slide ids already given to a slide.
     used_slide_ids: HashSet<SlideId>,
+    /// The notes master's colour scheme, which notes pages following it take.
+    notes_scheme: Option<Scheme>,
 }
 
 /// A page side in master units as points, else `fallback` when it is missing or out of range.
@@ -146,6 +148,7 @@ pub fn convert<'a>(d: &Doc<'a>, pictures: &'a [u8], app: &'a dyn Defaults) -> Pr
         animated: 0,
         targets: crate::link::Targets::read(&d.document),
         used_slide_ids: HashSet::new(),
+        notes_scheme: None,
     };
     // Slides get their ids first, so links to later slides can name them.
     for s in d.slides.iter().filter(|s| s.rec.kind == rt::SLIDE) {
@@ -389,6 +392,7 @@ impl<'a> Ctx<'a> {
         }
         self.p.notes_master = Some(Arc::new(master));
         self.notes_styles = Some(std::rc::Rc::new(styles));
+        self.notes_scheme = Some(scheme);
     }
 
     /// A title master: a layout of its main master holding its background and shapes.
@@ -569,6 +573,10 @@ impl<'a> Ctx<'a> {
             .and_then(|&i| d.notes.get(i))
             .map(|n| {
                 let own = self.notes_styles.clone();
+                // The notes page's own scheme unless it follows the notes master's (fMasterScheme).
+                let master = self.notes_scheme.unwrap_or(scheme);
+                let follows = n.rec.child(rt::NOTES_ATOM).and_then(|a| a.u16(4)).is_none_or(|f| f & 0x2 != 0);
+                let scheme = if follows { master } else { scheme_of(&n.rec).unwrap_or(master) };
                 self.notes(n, own.as_deref().unwrap_or(&styles), scheme)
             })
             .unwrap_or_default();
