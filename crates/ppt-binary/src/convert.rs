@@ -552,7 +552,7 @@ impl<'a> Ctx<'a> {
                 anims
                     .into_iter()
                     .flat_map(|(_, a, depth)| {
-                        let text = (depth > 1).then(|| find_shape(&shapes, a.shape)).flatten().and_then(|sh| sh.text.as_ref());
+                        let text = (depth > 0).then(|| find_shape(&shapes, a.shape)).flatten().and_then(|sh| sh.text.as_ref());
                         text.and_then(|t| crate::anim97::split_levels(&a, depth, t)).unwrap_or_else(|| vec![a])
                     })
                     .collect()
