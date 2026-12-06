@@ -18,7 +18,8 @@ assert!(craft_ppt_binary::import(b"not a .ppt", &craft_pptx::Plain).is_err());
 ```
 
 - `sniff(bytes)`, `import(bytes, &defaults)` and `import_checked(bytes, &defaults)`, which also
-  names the slides the file lists but whose objects are gone.
+  names the slides the file lists but whose objects are gone, and `pictures` when the picture
+  stream can't be read.
 - Main masters become masters, with their colour scheme, fonts, text styles, background and
   decorative shapes. Title masters become layouts of their main master.
 - Slides keep their shapes (preset and freeform geometry, groups, rotation and flips), fills, lines,
@@ -46,8 +47,8 @@ assert!(craft_ppt_binary::import(b"not a .ppt", &craft_pptx::Plain).is_err());
   couldn't keep (once each): transitions with no PowerPoint 97 effect, transition and click action
   sounds that aren't embedded WAV or AIFF, lengths other than the three speeds', waits before
   advancing past a day, animations, turned or flipped tables (written upright), table styles, table
-  rows and columns under half a point (written half a point wide), table cells past the cell limit,
-  charts, audio and video, ink, freeform geometry (written as its box), preset shapes with no
+  rows and columns under half a point (widened to just over half a point), table cells past the cell
+  limit, charts, audio and video, ink, freeform geometry (written as its box), preset shapes with no
   PowerPoint 97 shape type (written as rectangles, named), adjustments of presets other than a
   rounded rectangle, crops of picture fills, shapes on layouts, picture bullets, embedded objects
   and 3-D models (kept as their picture when they have a preview or poster, reported when they
