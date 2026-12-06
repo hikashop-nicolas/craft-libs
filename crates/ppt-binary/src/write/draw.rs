@@ -291,7 +291,7 @@ impl<'p> Drawing<'p> {
         let body_ph = ph(PhType::Body);
         // The notes master body's fill and line, else none.
         let mut props = self.fill_props(w, body_ph.and_then(|s| s.fill.as_ref()), false);
-        props.extend(self.line_props(body_ph.and_then(|s| s.line.as_ref())));
+        props.extend(self.line_props(body_ph.and_then(|s| s.line.as_ref()), w));
         let scheme = self.page.scheme.clone();
         let mut kids = vec![fsp(RECT, spid, 0xA00), fopt(props)];
         kids.push(client_anchor(&body));
@@ -690,7 +690,7 @@ impl<'p> Drawing<'p> {
                 None => line = Some(l.clone()),
             }
         }
-        props.extend(self.line_props(line.as_ref()));
+        props.extend(self.line_props(line.as_ref(), w));
         shadow_props(&mut props, sh, &self.page.scheme);
         // An empty placeholder still has its text box, so it shows its prompt.
         let empty = TextBody::default();
@@ -914,12 +914,17 @@ impl<'p> Drawing<'p> {
         }
     }
 
-    fn line_props(&self, line: Option<&Line>) -> Vec<Prop> {
+    fn line_props(&self, line: Option<&Line>, w: &mut Writer) -> Vec<Prop> {
         let off = vec![Prop::new(prop::LINE_BOOLS, 0x0008_0000)];
         let Some(l) = line else { return off };
         let color = match l.fill.as_ref() {
             None | Some(Fill::None) => return off,
-            Some(f) => text::fill_rgb(f, &self.page.scheme).unwrap_or(craft_pptx::Rgba::BLACK),
+            Some(f) => {
+                if matches!(f, Fill::Gradient(_) | Fill::Pattern(_) | Fill::Picture(_)) {
+                    w.lose("gradient, pattern and picture lines (written in one colour)");
+                }
+                text::fill_rgb(f, &self.page.scheme).unwrap_or(craft_pptx::Rgba::BLACK)
+            }
         };
         let mut v = vec![Prop::new(prop::LINE_COLOR, colorref(color))];
         if let Some(Fill::Solid { color: c }) = &l.fill
