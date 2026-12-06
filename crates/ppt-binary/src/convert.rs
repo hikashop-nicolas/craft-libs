@@ -101,8 +101,8 @@ struct Ctx<'a> {
     text_items: std::cell::Cell<usize>,
     /// The current slide's PowerPoint 97 animations, with their order.
     anims: Vec<(i16, craft_pptx::Animation, u8)>,
-    /// Master placeholders' PowerPoint 97 build types, by master and placeholder kind.
-    master_builds: HashMap<(u32, u8), u8>,
+    /// Master placeholders' PowerPoint 97 build types (`None`: not built), by master and kind.
+    master_builds: HashMap<(u32, u8), Option<u8>>,
     /// The current slide's shapes by their id in the file.
     spids: HashMap<u32, ShapeId>,
     /// File shape ids the current slide's PowerPoint 2002 timeline animates.
@@ -462,8 +462,8 @@ impl<'a> Ctx<'a> {
         }
         for s in shapes {
             self.master_props.insert((master, s.spid), s.props.clone());
-            if let (Some(ph), Some(b)) = (s.placeholder, s.anim.and_then(crate::anim97::build_type)) {
-                self.master_builds.insert((master, ph.kind), b);
+            if let Some(ph) = s.placeholder {
+                self.master_builds.insert((master, ph.kind), s.anim.and_then(crate::anim97::build_type));
             }
             self.remember_master_props(master, &s.children, depth + 1);
         }
@@ -542,17 +542,18 @@ impl<'a> Ctx<'a> {
         // In the slide's build order; those following the master's order come last.
         let mut anims = std::mem::take(&mut self.anims);
         anims.sort_by_key(|(order, ..)| (*order < 0, *order.max(&0)));
-        let anims: Vec<craft_pptx::Animation> = anims
-            .into_iter()
-            .flat_map(|(_, a, depth)| {
-                let text = (depth > 1).then(|| find_shape(&shapes, a.shape)).flatten().and_then(|sh| sh.text.as_ref());
-                text.and_then(|t| crate::anim97::split_levels(&a, depth, t)).unwrap_or_else(|| vec![a])
-            })
-            .collect();
         // PowerPoint 2002's time nodes supersede the PowerPoint 97 build settings, unless they are
         // empty (other programs write an empty tree beside the builds).
         let spids = std::mem::take(&mut self.spids);
-        let animations = crate::anim10::read(&s.rec, &shapes, &|f| spids.get(&f).copied()).filter(|a| !a.is_empty()).unwrap_or(anims);
+        let animations = crate::anim10::read(&s.rec, &shapes, &|f| spids.get(&f).copied()).filter(|a| !a.is_empty()).unwrap_or_else(|| {
+            anims
+                .into_iter()
+                .flat_map(|(_, a, depth)| {
+                    let text = (depth > 1).then(|| find_shape(&shapes, a.shape)).flatten().and_then(|sh| sh.text.as_ref());
+                    text.and_then(|t| crate::anim97::split_levels(&a, depth, t)).unwrap_or_else(|| vec![a])
+                })
+                .collect()
+        });
         // The slide's own headers and footers, else the document's for every slide but title
         // slides when the document skips those.
         let skip = atom.geom == 0 && self.p.header_footer.hide_on_title;
@@ -706,7 +707,8 @@ impl<'a> Ctx<'a> {
             0x0E | 0x10 | 0x12 => &[0x02, 0x04],
             _ => return None,
         };
-        Some(scope.masters.iter().flatten().find_map(|&m| kinds.iter().find_map(|&k| self.master_builds.get(&(m, k)).copied())))
+        // The nearest master holding such a placeholder decides, built or not.
+        Some(scope.masters.iter().flatten().find_map(|&m| kinds.iter().find_map(|&k| self.master_builds.get(&(m, k)).copied())).flatten())
     }
 
     fn shape(&mut self, raw: &RawShape<'a>, scope: &Scope, depth: usize, map: Map) -> Option<Shape> {
@@ -734,13 +736,16 @@ impl<'a> Ctx<'a> {
         }
         s.click = raw.click.as_ref().and_then(|l| self.action(l));
         s.hover = raw.hover.as_ref().and_then(|l| self.action(l));
+        let mut built = false;
         if !scope.master
             && let Some(data) = raw.anim
             && let Some(a) = crate::anim97::read(data, s.id, &scope.scheme, self.master_build(raw, scope))
         {
             self.anims.push(a);
-            self.animated += 1;
-        } else if !scope.master && self.anim_targets.contains(&raw.spid) {
+            built = true;
+        }
+        // Animated by what the slide plays: the timeline's targets, else the PowerPoint 97 builds.
+        if !scope.master && if self.anim_targets.is_empty() { built } else { self.anim_targets.contains(&raw.spid) } {
             self.animated += 1;
         }
         if raw.is_group {

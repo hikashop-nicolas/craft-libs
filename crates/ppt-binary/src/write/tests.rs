@@ -598,6 +598,31 @@ fn tables_in_scaled_or_deep_groups_and_split_merged_borders_read_back() {
     assert!(lost.iter().any(|l| l.contains("32 deep")), "{lost:?}");
 }
 
+/// A cell's vertical text reads back on the cell, and a thin column in a group drawn at three
+/// quarters stays a column once its edges are rounded to master units.
+#[test]
+fn vertical_cells_and_thin_columns_in_scaled_groups_read_back() {
+    let mut t = craft_pptx::Table::new(2, 2, 100.1, 75.0);
+    t.style = "none".into();
+    t.cols = vec![0.1, 100.0];
+    t.rows[0].cells[1].vertical = Some(craft_drawingml::text::TextDir::Vertical);
+    let mut tsh = shape(1031, [0.0, 0.0, 100.1, 150.0]);
+    tsh.kind = ShapeKind::Table(t);
+    let mut group = shape(1032, [100.0, 300.0, 75.075, 112.5]);
+    group.kind = ShapeKind::Group { children: vec![tsh], child: Xfrm::new(0.0, 0.0, 100.1, 150.0) };
+    let mut p = deck();
+    Arc::make_mut(&mut p.slides[1]).shapes.push(group);
+    let (bytes, lost) = crate::export_report(&p).unwrap();
+    assert!(lost.iter().any(|l| l.contains("half a point")), "{lost:?}");
+    let back = read(&bytes);
+    let g = find(&back.slides[1], |sh| sh.name == "Shape 1032");
+    let ShapeKind::Group { children, .. } = &g.kind else { panic!("not a group") };
+    let ShapeKind::Table(t) = &children[0].kind else { panic!("{:?}", children[0].kind) };
+    assert_eq!(t.n_cols(), 2);
+    assert_eq!(t.rows[0].cells[1].vertical, Some(craft_drawingml::text::TextDir::Vertical));
+    assert_eq!(t.rows[0].cells[0].vertical, None);
+}
+
 #[test]
 fn gradients_keep_inner_stops_hard_edges_and_end_opacity() {
     let c = |r, g, b| ColorRef::rgb(Rgba::rgb(r, g, b));
@@ -932,6 +957,35 @@ fn a_bitmap_with_a_gap_before_its_pixels_reads_back_tightly_packed() {
     let pic = find(&back.slides[0], |sh| sh.name == "Shape 1040");
     let ShapeKind::Picture { fill } = &pic.kind else { panic!("not a picture") };
     assert_eq!(back.media(fill.media).unwrap().data.as_slice(), bmp(0).as_slice());
+}
+
+/// A BI_ALPHABITFIELDS bitmap with the 40-byte header is reported, not written with its colour
+/// masks taken for a gap and dropped.
+#[test]
+fn an_alpha_bitfields_bitmap_is_reported_not_stripped() {
+    let mut b = b"BM".to_vec();
+    b.extend_from_slice(&(54u32 + 16 + 4).to_le_bytes());
+    b.extend_from_slice(&[0; 4]);
+    b.extend_from_slice(&(54u32 + 16).to_le_bytes());
+    b.extend_from_slice(&40u32.to_le_bytes());
+    b.extend_from_slice(&1i32.to_le_bytes());
+    b.extend_from_slice(&1i32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&32u16.to_le_bytes());
+    b.extend_from_slice(&6u32.to_le_bytes());
+    b.extend_from_slice(&[0; 20]);
+    for mask in [0x00FF_0000u32, 0xFF00, 0xFF, 0xFF00_0000] {
+        b.extend_from_slice(&mask.to_le_bytes());
+    }
+    b.extend_from_slice(&[1, 2, 3, 4]);
+    let mut p = deck();
+    let media = p.add_media("image3.bmp", "image/bmp", b).unwrap();
+    let s = Arc::make_mut(&mut p.slides[0]);
+    let mut pic = shape(1041, [60.0, 300.0, 50.0, 50.0]);
+    pic.kind = ShapeKind::Picture { fill: craft_pptx::style::PictureFill { media, ..Default::default() } };
+    s.shapes.push(pic);
+    let (_, lost) = crate::export_report(&p).unwrap();
+    assert!(lost.iter().any(|l| l.starts_with("pictures in a format")), "{lost:?}");
 }
 
 #[test]
